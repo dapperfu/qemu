@@ -1,0 +1,88 @@
+/*
+ * NXP MPC5744P system on chip
+ *
+ * e200 fork only; not for upstream (docs/devel/code-provenance.rst).
+ * Plan: plans/qemu-mpc5744p.md, D6 and Q2.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#ifndef HW_PPC_MPC5744P_SOC_H
+#define HW_PPC_MPC5744P_SOC_H
+
+#include "qemu/units.h"
+#include "hw/core/sysbus.h"
+#include "hw/core/clock.h"
+#include "hw/char/mpc5744p_linflexd.h"
+#include "hw/misc/e200_testdev.h"
+#include "hw/misc/mpc5744p_sscm.h"
+#include "hw/watchdog/mpc5744p_swt.h"
+#include "target/ppc/cpu-qom.h"
+#include "qom/object.h"
+
+#define TYPE_MPC5744P_SOC "mpc5744p-soc"
+OBJECT_DECLARE_SIMPLE_TYPE(MPC5744PSoCState, MPC5744P_SOC)
+
+/* Memories (MPC5744PRM Tables 5-1 and 5-4) */
+#define MPC5744P_UTEST_BASE         0x00400000
+#define MPC5744P_UTEST_SIZE         (16 * KiB)
+#define MPC5744P_DFLASH_BASE        0x00800000
+#define MPC5744P_DFLASH_SIZE        (96 * KiB)
+#define MPC5744P_CFLASH_BASE        0x00F98000
+#define MPC5744P_CFLASH_SIZE        0x00268000  /* to 0x011FFFFF */
+#define MPC5744P_CFLASH_MIRROR      0x08F98000
+#define MPC5744P_SRAM_BASE          0x40000000
+#define MPC5744P_SRAM_SIZE          (384 * KiB)
+#define MPC5744P_DMEM_BASE          0x50800000
+#define MPC5744P_DMEM_SIZE          (64 * KiB)
+
+/* Peripheral bridge windows */
+#define MPC5744P_PBRIDGE1_BASE      0xF8000000
+#define MPC5744P_PBRIDGE0_BASE      0xFC000000
+#define MPC5744P_PBRIDGE_SIZE       (64 * MiB)
+
+/* Modelled peripherals */
+#define MPC5744P_LINFLEXD0_BASE     0xFBE84000
+#define MPC5744P_LINFLEXD1_BASE     0xFFE90000
+#define MPC5744P_SWT0_BASE          0xFC050000
+#define MPC5744P_SSCM_BASE          0xFFFF8000
+#define MPC5744P_BAM_BASE           0xFFFFC000
+/* Emulator-only test device, in a slot Table 5-1 lists as reserved */
+#define MPC5744P_TESTDEV_BASE       0xFFF70000
+
+#define MPC5744P_IRCOSC_HZ          16000000
+
+#define MPC5744P_NUM_LINFLEXD       2
+#define MPC5744P_NO_KERNEL_ENTRY    UINT64_MAX
+
+struct MPC5744PSoCState {
+    SysBusDevice parent_obj;
+
+    /* Properties */
+    char *cpu_type;
+    bool test_device;
+    bool boot_tlb_map;
+
+    /*
+     * Start address used when no boot sector holds a valid RCHW, set by
+     * the board from -kernel (MPC5744P_NO_KERNEL_ENTRY when none).
+     */
+    uint64_t kernel_entry;
+
+    PowerPCCPU *cpu;
+    Clock *ircosc;
+
+    MemoryRegion utest;
+    MemoryRegion dflash;
+    MemoryRegion cflash;
+    MemoryRegion cflash_mirror;
+    MemoryRegion sram;
+    MemoryRegion dmem;
+
+    MPC5744PLinFlexDState linflexd[MPC5744P_NUM_LINFLEXD];
+    MPC5744PSWTState swt;
+    MPC5744PSSCMState sscm;
+    E200TestDevState testdev;
+};
+
+#endif
