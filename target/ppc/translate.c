@@ -1209,6 +1209,20 @@ void spr_write_e500_l1csr1(DisasContext *ctx, int sprn, int gprn)
     gen_store_spr(sprn, t0);
 }
 
+/*
+ * e200 (fork only): keep every L1CSR1 bit but the invalidate and lock
+ * flash clear commands, which complete at once (e200z4RM Table 9-2).
+ * Startup code polls ICINV until it reads 0.
+ */
+void spr_write_e200_l1csr1(DisasContext *ctx, int sprn, int gprn)
+{
+    TCGv t0 = tcg_temp_new();
+
+    tcg_gen_andi_tl(t0, cpu_gpr[gprn],
+                    ~(target_ulong)(L1CSR1_E200_ICINV | L1CSR1_E200_ICLFC));
+    gen_store_spr(sprn, t0);
+}
+
 void spr_write_e500_l2csr0(DisasContext *ctx, int sprn, int gprn)
 {
     TCGv t0 = tcg_temp_new();
