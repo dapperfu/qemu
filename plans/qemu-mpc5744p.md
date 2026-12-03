@@ -3,10 +3,16 @@
 Checkout: `/tun/projects/qemu`, `origin` = `github.com/dapperfu/qemu`, base
 `master` @ fbb87b0d35 (QEMU 11.1.92). Work branch: `e200-vle-mpc5744p`.
 
-This file is the plan of record for the emulator. It supersedes the first
-draft in `llvm-project/plans/qemu-mpc5744p.md` (abcd60925e2b), which it
-re-checks against this tree and extends with a third CPU model and the
-SPE/SPE2/EFPU2 design with host SIMD acceleration (D11). Companion plans in
+This file is the plan of record for the emulator. The emulator exists for
+serial round-trip testing: host-side tests talk to the firmware over the
+board's serial bus, and QEMU exposes that bus as a virtual serial port so
+the same tests run unchanged against QEMU and the real DEVKIT (D13, S1-S4).
+
+The plan supersedes the first draft in
+`llvm-project/plans/qemu-mpc5744p.md` (abcd60925e2b), which it re-checks
+against this tree and extends with a third CPU model, the SPE/SPE2/EFPU2
+design with host SIMD acceleration (D11) and serial round-trip testing
+(D13). Companion plans in
 the sibling LLVM fork: `plans/ppc-vle-e200.md` (VLE/e200 toolchain, the
 emulator's main user and test oracle) and `plans/spe2pim.md` (SPE2
 intrinsics and the SPE2 encoding decision).
@@ -18,16 +24,24 @@ intrinsics and the SPE2 encoding decision).
 - Reference map
 - The hardware
 - Where QEMU stands
-- Architecture decisions D1-D12
-- Milestones Q0-Q13
+- Architecture decisions D1-D13 (D13: serial round-trip testing)
+- Milestones Q0-Q13, serial track S1-S4
 - Peripheral coverage
-- Testing T1-T10
+- Testing T1-T11
 - Status
 - Open items
 - Risks
 
 ## Goal
 
+0. **Serial round-trip testing, the purpose of the whole plan.** A host
+   test sends bytes to the firmware over the board's serial bus and checks
+   the replies. On the DEVKIT that bus is LINFlexD_1 behind the OpenSDA USB
+   virtual COM port (`/dev/ttyACM<n>`). QEMU exposes the same emulated bus
+   as a virtual serial port (a pty with a stable path), so one test suite
+   runs unchanged against the board and against QEMU and their transcripts
+   can be compared byte for byte. The same holds for LINFlexD_0, LIN and
+   CAN (SocketCAN). Goals 1-5 serve this one (D13, S1-S4, T11).
 1. A QEMU machine `devkit-mpc5744p` boots the unmodified flash image of an
    NXP DEVKIT-MPC5744P program (RCHW boot header, startup, interrupts,
    peripherals) and runs the 20 examples in
@@ -186,6 +200,13 @@ No such chip exists; the machine says so in its help text.
   PC11 (red), PC12, PC13, active low; SW1 on PF12, SW2 on PF13. XOSC is
   40 MHz ("40 MHz XOSC selected as input of PLL0", `mode_entry.c`); IRCOSC
   is 16 MHz. The SPI examples need jumpers from DSPI_1 to DSPI_2.
+- **Serial use in the examples.** The examples only transmit to the PC:
+  `LINFlexD_UART_MPC5744P` sets LINFlexD_1 to 19200 8N1 ("Terminal: 19200,
+  8N1") and sends a test message (`testLINFlexD_1`). None reads from the
+  PC. `testLINFlexD_0` is an on-board loopback from LINFlexD_0 to
+  LINFlexD_1. Round-trip testing therefore needs its own firmware (D13).
+- **Flashing.** `make flash` runs `osf flash <elf>` (opensda_flasher,
+  `DEVKIT-Makefile/include.mk`).
 
 ## Where QEMU stands (checked at fbb87b0d35)
 
@@ -242,6 +263,17 @@ No such chip exists; the machine says so in its help text.
 - **softfloat hardfloat** (`fpu/softfloat.c`, `can_use_fpu`) uses the host
   FPU only for IEEE round-to-nearest with inexact already raised. It cannot
   serve EFPU mode 0 as it is.
+- **Serial and bus backends** for D13:
+  - `-chardev pty` takes `path=` and creates a symlink to the allocated
+    `/dev/pts/<n>`, so tests get a stable port name (`chardev/char-pty.c`).
+  - A `serial` chardev (host tty) applies `CHR_IOCTL_SERIAL_SET_PARAMS`
+    (speed, parity, data bits, stop bits) and `CHR_IOCTL_SERIAL_SET_BREAK`
+    from the device model (`chardev/char-serial.c`); `CHR_EVENT_BREAK`
+    reports breaks the other way (`include/chardev/char.h`).
+  - `can-host-socketcan` joins a `can-bus` to a host SocketCAN interface
+    (`net/can/can_socketcan.c`), real (`can0`) or virtual (`vcan0`).
+  - Record/replay (`-icount ...,rr=record|replay`) covers chardev input, so
+    a failing serial session can be replayed exactly.
 - **Reusable:** Book E exception delivery (`powerpc_excp_booke`), the Book E
   2.06 MMU (`mmu-booke.c`, `POWERPC_MMU_BOOKE206`), Book E timers
   (`ppc_booke_timers_init`, `hw/ppc/ppc_booke.c`), FlexCAN
@@ -391,6 +423,7 @@ ISI/DSI with the ESR bits of 15.8.5.3/15.8.5.4.
   peripherals. `hw/ppc/devkit_mpc5744p.c` is the board: 40 MHz XOSC,
   `serial0` = LINFlexD_1 (USB virtual COM port), `serial1` = LINFlexD_0, LED
   and button GPIOs, one `can-bus` for the three FlexCANs, SPI jumper wiring.
+  The backends for round-trip testing are in D13.
 - Memory regions follow Table 5-1/5-4. Code flash, data flash and UTEST are
   ROM devices (`romd`) behind the C55FMC model, so reads are fast and
   program/erase goes through the controller. Mirrors are aliases. SRAM and
@@ -639,13 +672,92 @@ address state in rA, as SPE2PIM 3.2.3 defines. They need no new CPU state.
     double FPU path (none known among QEMU's 64-bit hosts) uses the
     reference path.
 
+### D13. Serial round-trip testing
+
+The emulator exists to run serial round-trip tests. A host program sends
+bytes to the firmware over the board's serial bus and checks what comes
+back. The same test, unchanged, runs against the real DEVKIT and against
+QEMU, which stands in for the board by exposing the emulated bus as a
+virtual serial port that host tools open like the physical one.
+
+- **Ports.**
+
+  | Bus | Real DEVKIT | QEMU |
+  | --- | --- | --- |
+  | LINFlexD_1 UART, USB virtual COM through OpenSDA | `/dev/ttyACM<n>` (`/dev/serial/by-id/...`) | `-chardev pty,id=lin1,path=<run dir>/ttyLIN1` on `serial0`: a stable symlink to `/dev/pts/<n>` |
+  | LINFlexD_0 UART or LIN (PB2/PB3, LIN PHY) | USB-UART or USB-LIN adapter on the motherboard | pty in UART mode; socket chardev with the LIN frame protocol (Q8) in LIN mode |
+  | FlexCAN CAN_0-2 | USB-CAN adapter as SocketCAN `can0` | `can-bus` plus `can-host-socketcan,if=vcan0` |
+
+  Either way host tools see a tty (pyserial, minicom, FreeMASTER-style
+  monitors) or a SocketCAN interface (`candump`, python-can).
+- **Line settings follow the guest.** LINFlexD computes the baud rate from
+  LINIBRR/LINFBRR and its input clock (Clock framework, D7), and word
+  length, parity and stop bits from UARTCR. On every change it calls
+  `qemu_chr_fe_ioctl(CHR_IOCTL_SERIAL_SET_PARAMS)`, so a `serial` backend
+  (a real host tty) runs at the guest's settings. Breaks pass both ways
+  through `CHR_IOCTL_SERIAL_SET_BREAK` and `CHR_EVENT_BREAK`.
+- **Line mismatch, as on the board.** A pty passes no baud rate to QEMU,
+  but the termios that the host tool set on the slave side can be read
+  from the master (to verify in S2). `line-check=warn` (default) logs when
+  the host side's baud or format differs from the guest's. `line-check=error`
+  delivers the received bytes with framing errors (UARTSR FEF), as a
+  mismatched board would, so a firmware baud-rate bug fails in QEMU the way
+  it fails on the board.
+- **Character timing.** Bytes move at the configured baud rate in virtual
+  time: one character takes (start + data + parity + stop bits) / baud.
+  The TX-complete and RX-ready flags, the UART timeout counters
+  (UARTPTO/UARTCTO) and DMA requests follow that timing, so firmware that
+  waits on them behaves as on the board. When the guest reads too slowly,
+  the model stops accepting host bytes by default (`can_receive` returns 0,
+  nothing is lost); `rx-overrun=model` drops them and sets the overrun flag
+  as the chip does.
+- **Time base.** Round trips with a host process need guest time to track
+  the wall clock: run without `-icount` or with `-icount
+  shift=auto,sleep=on`. For deterministic CI runs the harness drives a
+  socket chardev under `-icount shift=<n>,sleep=off`, and records the
+  session (`rr=record`) so a failure replays exactly.
+- **Board in the loop.** `-chardev serial,path=/dev/ttyUSB<n>` connects an
+  emulated LINFlexD to a physical USB-UART. Wired to the real board's
+  LINFlexD_0 pins, QEMU and the DEVKIT talk across a real wire. Two QEMU
+  instances talk over a socket chardev.
+- **Harness.** `tests/serial-roundtrip/` in the fork, Python with pyserial
+  (python-can for CAN). Each test is written once against a target
+  interface:
+  - `board`: flash with `osf flash <elf>`, open the OpenSDA port, reset
+    (method in Open items), read LEDs through the firmware.
+  - `qemu`: start `qemu-system-ppc -M devkit-mpc5744p -kernel <elf>` with
+    the pty backend and QMP, open the symlink, reset with QMP
+    `system_reset`, read LEDs with `qom-get`.
+  Every run writes a transcript: bytes in each direction with timestamps
+  and line settings.
+- **Round-trip firmware.** `UART_RoundTrip_MPC5744P`, built from the DEVKIT
+  startup with both toolchains, speaks a framed command protocol on
+  LINFlexD_1 (length, command, payload, CRC-16). Commands:
+  - echo;
+  - identify (PVR, SVR, PIR, SIUL2_MIDR1/2, build ID, toolchain);
+  - set line parameters, acknowledged at the old rate and then used at
+    the new one;
+  - peek and poke memory and registers, limited to an allow-list;
+  - run a numbered kernel on operands from the host and return the result
+    with CR, XER, SPEFSCR and any interrupt report (SRR0, SRR1, ESR). The
+    T3 signature cases become kernels, so the host drives them with any
+    operands it likes;
+  - set LEDs and read buttons.
+  Polled, interrupt-driven and DMA-driven builds of the same protocol
+  exercise LINFlexD's three data paths.
+- **Comparison.** Board and QEMU transcripts must match byte for byte.
+  Timing is reported with a tolerance, not asserted, until S2 has checked
+  the clock and UART timing model against the board.
+
 ## Milestones
 
 Each milestone ends with its exit test passing and the Status table
 updated. Q-numbers avoid confusion with the LLVM plan's M-numbers.
 
-Two tracks can run in parallel after Q3: the SoC track (Q6-Q10) and the
-SPE track (Q5, Q11). Q4 needs Q3; Q12 needs both tracks.
+Three tracks run in parallel after Q3: the SoC track (Q6-Q10), the SPE
+track (Q5, Q11) and the serial round-trip track (S1-S4), which starts as
+soon as a VLE image can echo bytes (S1) and grows as the SoC track adds
+clocks, interrupts and DMA. Q4 needs Q3; Q12 needs all three tracks.
 
 | Milestone | Needs |
 | --- | --- |
@@ -657,7 +769,11 @@ SPE track (Q5, Q11). Q4 needs Q3; Q12 needs both tracks.
 | Q5 EFPU2 and SPE 1.1 engine | Q1 (Q3 for VLE tests) |
 | Q6-Q10 SoC peripherals | Q4 |
 | Q11 SPE2 and `e200z760n3` | Q5 |
-| Q12 Tooling, LLVM integration | Q5, Q10, Q11 |
+| S1 First serial round trip | Q2, Q3 |
+| S2 Line settings and timing | S1, Q6 |
+| S3 Interrupt, DMA, LIN and CAN round trips | S2, Q7, Q8 |
+| S4 Feature round trips (board vs QEMU) | S1, Q4, Q5 |
+| Q12 Tooling, LLVM integration | Q5, Q10, Q11, S3, S4 |
 | Q13 Later | - |
 
 ### Q0: Plan and fork branch
@@ -696,7 +812,8 @@ alignment interrupts, DEC interrupt.
       unimplemented-device slots for all of Table 5-1.
 - [ ] SSCM boot search (56.4.5) and image loading (ELF, raw flash; S19 and
       HEX through `objcopy -O binary` in the runner).
-- [ ] LINFlexD in UART buffer mode, polled (enough for `TransmitData`).
+- [ ] LINFlexD in UART buffer mode, polled, transmit and receive (enough
+      for `TransmitData` and the S1 echo firmware), on any chardev backend.
 - [ ] The test device.
 - [ ] SWT_0 functional (unlock keys, disable, timeout reset), since every
       startup touches it first.
@@ -862,6 +979,72 @@ Exit: every row of `spe2-encodings.tsv` decodes (T1 against `llvm-objdump`)
 and passes T9; the LLVM fork's SPE2 intrinsic tests, compiled and run on
 `e200-test`, match the Python model.
 
+### S1: First serial round trip
+
+- [ ] `devkit-mpc5744p` documents the round-trip setup: `serial0` on
+      `-chardev pty,id=lin1,path=<run dir>/ttyLIN1`, QMP on a socket.
+- [ ] Round-trip firmware (D13) with the echo and identify commands,
+      polled LINFlexD_1, built with both toolchains; it lives next to the
+      DEVKIT examples so `osf flash` puts it on the board.
+- [ ] Harness skeleton (`tests/serial-roundtrip/`) with the `qemu` and
+      `board` targets and transcripts.
+- [ ] Echo suite: every byte value, frame lengths 1-4096, back-to-back
+      frames, host-side close and reopen of the port.
+
+Exit: the echo suite passes on QEMU (`e200z4251n3`) and on the DEVKIT with
+the same command line apart from `--target`, and the transcripts match.
+
+### S2: Line settings and timing
+
+- [ ] Baud rate from LINIBRR/LINFBRR and the Clock framework, formats from
+      UARTCR; `CHR_IOCTL_SERIAL_SET_PARAMS` and the break ioctl out,
+      `CHR_EVENT_BREAK` in.
+- [ ] Character timing in virtual time, UARTPTO/UARTCTO timeouts,
+      `rx-overrun`.
+- [ ] `line-check`, after checking that the pty master reports the
+      termios the host tool set on the slave (Linux).
+- [ ] Set-line-parameters command; sweep of the baud rates and formats the
+      OpenSDA bridge supports (Open items) on both targets.
+- [ ] Measure round-trip latency and throughput on the board and calibrate
+      the timing tolerance from it.
+
+Exit: the sweep passes on both targets; a deliberately wrong host baud rate
+fails on the board and, with `line-check=error`, fails the same way in
+QEMU.
+
+### S3: Interrupt, DMA, LIN and CAN round trips
+
+- [ ] Interrupt-driven and DMA-driven builds of the firmware (FIFO mode,
+      eDMA); burst and back-pressure tests.
+- [ ] LINFlexD_0 UART on a second pty; LIN mode over the socket frame
+      protocol with a host-side LIN master and slave; the board side
+      through a USB-LIN adapter (Open items).
+- [ ] FlexCAN round trip: the firmware returns each frame with ID + 1; QEMU
+      on `vcan0` through `can-host-socketcan`, the board on `can0` through
+      a USB-CAN adapter; one python-can test for both.
+- [ ] Board in the loop: QEMU's LINFlexD_0 on a USB-UART wired to the
+      board's LINFlexD_0 pins; each side's transcript checks the other.
+
+Exit: the S1 and S2 suites pass on the interrupt and DMA builds on both
+targets; the LIN and CAN round trips pass on QEMU, and on the board when
+the adapters are attached.
+
+### S4: Feature round trips, board against QEMU
+
+- [ ] Kernel commands for the T3 cases: VLE ALU/CR corner cases, EFPU2
+      default results and SPEFSCR (FG/FX, `efsmadd`), `e_lmv*`, alignment,
+      program and system-call interrupt reports, MPU violations.
+- [ ] Random-operand campaigns: the harness sends the same operand stream
+      to the board and to QEMU and compares every reply; a mismatch is
+      reduced to a minimal case and recorded in this plan.
+- [ ] The same protocol on `e200-test`'s UART, so SPE and SPE2 kernels on
+      the what-if cores use the same harness (compared with the D11
+      reference, since no board has those cores).
+
+Exit: 10^6 random EFPU2 operations and every T3 case agree between the
+board and QEMU; the FG/FX and `efsmadd` Open items are closed from the
+results.
+
 ### Q12: Tooling and LLVM integration
 
 - [ ] `plans/tools/e200_qemu_run.sh` (in the LLVM fork): runs an ELF on
@@ -874,9 +1057,11 @@ and passes T9; the LLVM fork's SPE2 intrinsic tests, compiled and run on
 - [ ] Board signature suite (T3) runs on QEMU and on the DEVKIT.
 - [ ] `docs/system/ppc/devkit-mpc5744p.rst` and `docs/system/ppc/e200.rst`
       in the fork: options (`-cpu`, `efpu-fast`, `strict-access`,
-      `test-device`), wiring, limits.
+      `test-device`, `line-check`, `rx-overrun`), wiring, the round-trip
+      setup and harness, limits.
 
-Exit: all 20 examples pass T5 with both toolchains; T3 matches the board.
+Exit: all 20 examples pass T5 with both toolchains; T3 (through S4) and
+T11 match the board.
 
 ### Q13: Later
 
@@ -933,9 +1118,9 @@ device's implementation step re-checks its own base.
   immediate, `e_cmph` and its sequence, ...), runs both with random inputs
   in one image (one VLE page, one Book E page), and compares GPRs, CR, XER,
   LR and CTR.
-- **T3 Board signatures.** Programs that run instruction sequences,
-  interrupts and MPU cases and print a signature over LINFlexD_1, run on the
-  DEVKIT (`make flash`) and on QEMU; the signatures must match. Cases: VLE
+- **T3 Board signatures.** Instruction sequences, interrupts and MPU
+  cases, run as kernel commands of the round-trip firmware (S4) on the
+  DEVKIT and on QEMU; the replies must match. Cases: VLE
   ALU/CR corner cases, EFPU2 default results and SPEFSCR bits (including FG
   and FX after non-exception instructions and the `efsmadd` rounding),
   `e_lmv*`, alignment/program/system-call interrupts with SRR0/SRR1/ESR, MPU
@@ -982,6 +1167,13 @@ device's implementation step re-checks its own base.
   loop. Each is reported as guest MIPS and host ns per guest instruction
   for: reference only, fast paths on, each tuned variant, and S1 if built.
   Results go into this plan's Status section with the host CPU model.
+- **T11 Serial round trip.** The S1-S4 suites of `tests/serial-roundtrip/`.
+  Against QEMU they run in CI in both modes: real time on a pty, and
+  deterministic on a socket with `-icount` and a recorded session. Against
+  the DEVKIT they run whenever a board is attached (`/dev/serial/by-id/`
+  present). A run passes when every reply is right and, for runs on both
+  targets, the transcripts match byte for byte; timing differences are
+  reported with the S2 tolerance.
 
 ## Status
 
@@ -999,6 +1191,10 @@ device's implementation step re-checks its own base.
 | Q9 Analog, motor control | not started |
 | Q10 Safety, flash | not started |
 | Q11 SPE2, e200z760n3 | not started |
+| S1 First serial round trip | not started |
+| S2 Line settings and timing | not started |
+| S3 Interrupt, DMA, LIN, CAN round trips | not started |
+| S4 Feature round trips | not started |
 | Q12 Tooling, LLVM integration | not started |
 
 ## Open items
@@ -1019,6 +1215,16 @@ device's implementation step re-checks its own base.
 - **`efsmadd` rounding.** The page writes `(RA Xfp RB) +sp RD` and talks of
   an "intermediate product". Fused or rounded product is settled by T3;
   D11.5 supports both.
+- **OpenSDA serial bridge** (S1, S2): the baud rates and formats the
+  DEVKIT's OpenSDA virtual COM port supports, whether it passes breaks, and
+  how the harness resets the board between tests (an `osf` reset command,
+  or a firmware reset command through MC_RGM). To be checked on the board
+  with `osf`.
+- **Adapters for S3**: which USB-LIN, USB-CAN and USB-UART (3.3 V/5 V TTL
+  for the LINFlexD_0 pins) hardware is at hand.
+- **pty line settings** (S2): `line-check` assumes the pty master can read
+  the termios set on the slave. If it cannot, `line-check` works only on
+  socket and `serial` backends and the plan says so.
 - **Board documents.** The DEVKIT-MPC5744P user guide and schematic are not
   in `reference/`. The potentiometer's ADC channel, the CAN/LIN transceiver
   wiring and the OpenSDA details come from the examples' comments until
@@ -1047,5 +1253,7 @@ device's implementation step re-checks its own base.
 | Fast path differs from the reference in a corner case | wrong guest results that only show in rare data | D11.5 conditions are narrow; T8 is exhaustive where possible; `efpu-fast=off` switch; the slow-path trace event shows what left the fast path |
 | SPE2 encodings or RTL wrong | SPE2 code misbehaves with no silicon to compare | T1 against `llvm-objdump` (same probe data, so this catches decode bugs, not probe bugs); T9 against RTL; errata list kept current |
 | S1 register-file change is invasive | rebase pain against upstream | S1 is a measured spike, adopted only above the D12 gain threshold |
+| Serial round trips are flaky against a real-time guest | tests fail on host load, not on bugs | the protocol assumes nothing about timing beyond generous timeouts; CI also runs the deterministic socket + `-icount` mode; recorded sessions replay failures |
+| QEMU and board disagree on UART timing | timing-sensitive firmware passes in QEMU and fails on the board | S2 measures the board and sets the tolerance; transcripts carry timestamps so drift is visible |
 | Peripheral scope grows | the board track drags | fidelity tiers (D7); each example names the modules it needs; unimplemented devices log instead of failing |
 | Fork rules | work offered upstream by mistake | header comment in every new file, `README.e200`, fork-only rule in Ground rules |
