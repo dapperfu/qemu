@@ -163,6 +163,12 @@ config MPC5744P_SOC
     select E200_TESTDEV
     select UNIMP
 
+config DEVKIT_MPC5744P
+    bool
+    default y
+    depends on PPC
+    select MPC5744P_SOC
+
 config E500
     bool
     imply AT24C
