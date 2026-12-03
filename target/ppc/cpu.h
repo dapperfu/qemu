@@ -1143,6 +1143,11 @@ FIELD(FPSCR, FI, FPSCR_FI, 1)
 /* TLBnCFG encoding */
 #define TLBnCFG_N_ENTRY         0x00000fff      /* number of entries */
 #define TLBnCFG_HES             0x00002000      /* HW select supported */
+/*
+ * In MMU architecture version 1.0 the same bit is P2PSA: odd powers of
+ * two page sizes are available too (e200z4RM Table 10-5, e200 fork only).
+ */
+#define TLBnCFG_P2PSA           0x00002000
 #define TLBnCFG_AVAIL           0x00004000      /* variable page size */
 #define TLBnCFG_IPROT           0x00008000      /* IPROT supported */
 #define TLBnCFG_GTWE            0x00010000      /* Guest can write */
@@ -2885,6 +2890,11 @@ static inline ppcmas_tlb_t *booke206_get_tlbm(CPUPPCState *env, const int tlbn,
     int tlb_bits = ctz32(booke206_tlb_size(env, tlbn));
     int i;
 
+    if (!ways || !booke206_tlb_size(env, tlbn)) {
+        /* An absent TLB, such as TLB0 of the e200 cores */
+        return NULL;
+    }
+
     way &= ways - 1;
     ea >>= MAS2_EPN_SHIFT;
     ea &= (1 << (tlb_bits - ways_bits)) - 1;
@@ -2917,6 +2927,12 @@ static inline uint32_t booke206_tlbnps(CPUPPCState *env, const int tlbn)
         int i;
         for (i = min; i <= max; i++) {
             ret |= (1 << (i << 1));
+        }
+        if (tlbncfg & TLBnCFG_P2PSA) {
+            /* MINSIZE/MAXSIZE count in powers of 4 KB; add the odd powers */
+            for (i = min << 1; i < max << 1; i++) {
+                ret |= 1 << i;
+            }
         }
     }
 
