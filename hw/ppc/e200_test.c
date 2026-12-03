@@ -10,7 +10,8 @@
  *   0x00000000  RAM (-m, default 64 MiB)
  *   0xF0000000  16550 UART (byte registers, regshift 0) on serial0,
  *               interrupt on the core's external input
- *   0xF0001000  test control device (see e200_test_ctl_write)
+ *   0xF0001000  test device (hw/misc/e200_testdev.c): write the exit
+ *               status at +0, read "E200" at +4
  *
  * Boot: -kernel loads a big-endian ELF and starts at its entry point. At
  * every reset the machine writes two TLB1 entries, as an emulator
@@ -26,18 +27,17 @@
 #include "qemu/osdep.h"
 #include "qemu/units.h"
 #include "qemu/error-report.h"
-#include "qemu/log.h"
 #include "qapi/error.h"
 #include "cpu.h"
 #include "elf.h"
 #include "hw/core/boards.h"
 #include "hw/core/loader.h"
 #include "hw/char/serial-mm.h"
+#include "hw/misc/e200_testdev.h"
 #include "hw/ppc/ppc.h"
 #include "system/address-spaces.h"
 #include "system/kvm.h"
 #include "system/reset.h"
-#include "system/runstate.h"
 #include "system/system.h"
 
 #define TYPE_E200_TEST_MACHINE MACHINE_TYPE_NAME("e200-test")
@@ -46,66 +46,19 @@
 #define E200_TEST_IO_SIZE       (1 * MiB)
 #define E200_TEST_UART_BASE     (E200_TEST_IO_BASE + 0x0000)
 #define E200_TEST_CTL_BASE      (E200_TEST_IO_BASE + 0x1000)
-#define E200_TEST_CTL_SIZE      0x100
 #define E200_TEST_TB_FREQ       (100 * 1000 * 1000)
 #define E200_TEST_UART_BAUDBASE 115200
-
-/* Test control device registers */
-#define E200_TEST_CTL_EXIT      0x00    /* W: exit QEMU with this status */
-#define E200_TEST_CTL_ID        0x04    /* R: E200_TEST_CTL_ID_VALUE */
-#define E200_TEST_CTL_ID_VALUE  0x45323030  /* "E200" */
 
 typedef struct E200TestMachineState {
     MachineState parent_obj;
 
     PowerPCCPU *cpu;
-    MemoryRegion ctl;
+    E200TestDevState testdev;
     uint64_t entry;
 } E200TestMachineState;
 
 DECLARE_INSTANCE_CHECKER(E200TestMachineState, E200_TEST_MACHINE,
                          TYPE_E200_TEST_MACHINE)
-
-static uint64_t e200_test_ctl_read(void *opaque, hwaddr addr, unsigned size)
-{
-    switch (addr) {
-    case E200_TEST_CTL_ID:
-        return E200_TEST_CTL_ID_VALUE;
-    default:
-        qemu_log_mask(LOG_GUEST_ERROR,
-                      "e200-test: read of unknown register 0x%" HWADDR_PRIx
-                      "\n", addr);
-        return 0;
-    }
-}
-
-static void e200_test_ctl_write(void *opaque, hwaddr addr, uint64_t val,
-                                unsigned size)
-{
-    switch (addr) {
-    case E200_TEST_CTL_EXIT:
-        /* Status 0 is a pass; anything else is the failing test's code */
-        qemu_system_shutdown_request_with_code(
-            val ? SHUTDOWN_CAUSE_GUEST_PANIC : SHUTDOWN_CAUSE_GUEST_SHUTDOWN,
-            (int)(val & 0xff));
-        break;
-    default:
-        qemu_log_mask(LOG_GUEST_ERROR,
-                      "e200-test: write of unknown register 0x%" HWADDR_PRIx
-                      "\n", addr);
-        break;
-    }
-}
-
-static const MemoryRegionOps e200_test_ctl_ops = {
-    .read = e200_test_ctl_read,
-    .write = e200_test_ctl_write,
-    .endianness = DEVICE_BIG_ENDIAN,
-    .valid = {
-        .min_access_size = 4,
-        .max_access_size = 4,
-    },
-};
 
 /* TLB1 entry covering [base, base + size), size a power of 2 >= 1 KB */
 static void e200_test_set_tlb1(CPUPPCState *env, int entry, hwaddr base,
@@ -180,9 +133,10 @@ static void e200_test_init(MachineState *machine)
                    qdev_get_gpio_in(DEVICE(cpu), PPCE500_INPUT_INT),
                    E200_TEST_UART_BAUDBASE, serial_hd(0), DEVICE_BIG_ENDIAN);
 
-    memory_region_init_io(&ems->ctl, OBJECT(ems), &e200_test_ctl_ops, ems,
-                          "e200-test.ctl", E200_TEST_CTL_SIZE);
-    memory_region_add_subregion(sysmem, E200_TEST_CTL_BASE, &ems->ctl);
+    object_initialize_child(OBJECT(ems), "testdev", &ems->testdev,
+                            TYPE_E200_TESTDEV);
+    sysbus_realize(SYS_BUS_DEVICE(&ems->testdev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(&ems->testdev), 0, E200_TEST_CTL_BASE);
 
     if (machine->kernel_filename) {
         uint64_t entry;
