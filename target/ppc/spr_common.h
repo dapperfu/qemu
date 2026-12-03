@@ -152,6 +152,7 @@ void spr_write_excp_vector(DisasContext *ctx, int sprn, int gprn);
 void spr_read_thrm(DisasContext *ctx, int gprn, int sprn);
 void spr_write_e500_l1csr0(DisasContext *ctx, int sprn, int gprn);
 void spr_write_e500_l1csr1(DisasContext *ctx, int sprn, int gprn);
+void spr_write_e200_l1csr1(DisasContext *ctx, int sprn, int gprn);
 void spr_write_e500_l2csr0(DisasContext *ctx, int sprn, int gprn);
 void spr_write_booke206_mmucsr0(DisasContext *ctx, int sprn, int gprn);
 void spr_write_booke_pid(DisasContext *ctx, int sprn, int gprn);

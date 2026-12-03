@@ -120,6 +120,16 @@ enum {
 #define CPU_POWERPC_MPC5200_v12      CPU_POWERPC_G2LEgp1
 #define CPU_POWERPC_MPC5200B_v20     CPU_POWERPC_G2LEgp1
 #define CPU_POWERPC_MPC5200B_v21     CPU_POWERPC_G2LEgp1
+    /*
+     * e200 family (e200 fork only). PVR[0:15] is manufacturer, type and
+     * version (e200z4RM Table 2-3, e200z760RM PVR table); PVR[16:31] comes
+     * from SoC input pins and stays 0 until a board probe supplies it.
+     * The e200z4251n3 version field is not in any manual here, so its value
+     * is a placeholder (type e200z4, version 0); see plans/qemu-mpc5744p.md.
+     */
+    CPU_POWERPC_e200z4251n3        = 0x81500000,
+    CPU_POWERPC_e200z446n3         = 0x81550000,
+    CPU_POWERPC_e200z760n3         = 0x81630000,
     /* e300 family */
     /* e300 cores */
     CPU_POWERPC_e300c1             = 0x00830010,
@@ -477,6 +487,11 @@ enum {
     POWERPC_SVR_8610               = 0x80A00011,
     POWERPC_SVR_8641               = 0x80900021,
     POWERPC_SVR_8641D              = 0x80900121,
+    /*
+     * e200 fork only: SVR (SPR 1023) comes from SoC pins (e200z4RM 2.4.4).
+     * It reads 0 until a board probe gives the value.
+     */
+    POWERPC_SVR_E200               = 0x00000000 | POWERPC_SVR_E500,
 };
 
 #endif

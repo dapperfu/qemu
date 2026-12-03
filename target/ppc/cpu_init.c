@@ -2786,6 +2786,433 @@ POWERPC_FAMILY(G2LE)(ObjectClass *oc, const void *data)
                  POWERPC_FLAG_BE | POWERPC_FLAG_BUS_CLK;
 }
 
+/*
+ * e200 family (e200 fork only, never upstream; see plans/qemu-mpc5744p.md).
+ *
+ * Three cores:
+ *  - e200z446n3: Book E and VLE, 16-entry TLB1 MMU, SPE 1.1, EFPU2
+ *    (e200z4RM Rev. 0)
+ *  - e200z760n3: Book E and VLE, 64-entry TLB1 MMU, SPE2, EFPU2
+ *    (e200z760RM)
+ *  - e200z4251n3: the MPC5744P core; VLE only, MPU, EFPU2 scalar, LSP,
+ *    no timebase, fixed interrupt offsets (MPC5744PRM ch. 2, 7, 15)
+ * VLE decoding, the MPU, EFPU2, SPE2 and LSP arrive in later milestones;
+ * the insns_flags2 bits below record what each core has.
+ */
+
+/* Privileged read/write SPR with plain storage */
+static void register_e200_rw(CPUPPCState *env, int sprn, const char *name)
+{
+    spr_register(env, sprn, name,
+                 SPR_NOACCESS, SPR_NOACCESS,
+                 &spr_read_generic, &spr_write_generic,
+                 0x00000000);
+}
+
+/* Privileged read-only SPR with a fixed value */
+static void register_e200_ro(CPUPPCState *env, int sprn, const char *name,
+                             uint32_t value)
+{
+    spr_register(env, sprn, name,
+                 SPR_NOACCESS, SPR_NOACCESS,
+                 &spr_read_generic, SPR_NOACCESS,
+                 value);
+}
+
+/* User-readable, read-only SPR with a fixed value */
+static void register_e200_uro(CPUPPCState *env, int sprn, const char *name,
+                              uint32_t value)
+{
+    spr_register(env, sprn, name,
+                 &spr_read_generic, SPR_NOACCESS,
+                 &spr_read_generic, SPR_NOACCESS,
+                 value);
+}
+
+/*
+ * SPRs common to all three cores beyond the generic set: e200z4RM Table
+ * 2-15 and MPC5744PRM Table 7-2. Debug registers are storage only until the
+ * debug milestone (Q4).
+ */
+static void register_e200_common_sprs(CPUPPCState *env, uint32_t l1cfg0,
+                                      uint32_t l1cfg1)
+{
+    spr_register(env, SPR_BOOKE_PIR, "PIR",
+                 SPR_NOACCESS, SPR_NOACCESS,
+                 &spr_read_generic, &spr_write_pir,
+                 0x00000000);
+    spr_register(env, SPR_BOOKE_SPEFSCR, "SPEFSCR",
+                 &spr_read_spefscr, &spr_write_spefscr,
+                 &spr_read_spefscr, &spr_write_spefscr,
+                 0x00000000);
+    register_e200_rw(env, SPR_BOOKE_IAC3, "IAC3");
+    register_e200_rw(env, SPR_BOOKE_IAC4, "IAC4");
+    register_e200_rw(env, SPR_BOOKE_DVC1, "DVC1");
+    register_e200_rw(env, SPR_BOOKE_DVC2, "DVC2");
+    register_e200_rw(env, SPR_Exxx_DBCR3, "DBCR3");
+    register_e200_rw(env, SPR_E200_DBCR4, "DBCR4");
+    register_e200_rw(env, SPR_E200_DBCR5, "DBCR5");
+    register_e200_rw(env, SPR_E200_DBCR6, "DBCR6");
+    register_e200_rw(env, SPR_E200_IAC5, "IAC5");
+    register_e200_rw(env, SPR_E200_IAC6, "IAC6");
+    register_e200_rw(env, SPR_E200_IAC7, "IAC7");
+    register_e200_rw(env, SPR_E200_IAC8, "IAC8");
+    spr_register(env, SPR_E200_DDAM, "DDAM",
+                 &spr_read_generic, &spr_write_generic,
+                 &spr_read_generic, &spr_write_generic,
+                 0x00000000);
+    spr_register(env, SPR_E200_DEVENT, "DEVENT",
+                 &spr_read_generic, &spr_write_generic,
+                 &spr_read_generic, &spr_write_generic,
+                 0x00000000);
+    register_e200_rw(env, SPR_BOOKE_MCSRR0, "MCSRR0");
+    register_e200_rw(env, SPR_BOOKE_MCSRR1, "MCSRR1");
+    spr_register(env, SPR_BOOKE_MCSR, "MCSR",
+                 SPR_NOACCESS, SPR_NOACCESS,
+                 &spr_read_generic, &spr_write_clear,
+                 0x00000000);
+    register_e200_rw(env, SPR_Exxx_MCAR, "MCAR");
+    register_e200_rw(env, SPR_HID0, "HID0");
+    register_e200_rw(env, SPR_HID1, "HID1");
+    register_e200_rw(env, SPR_Exxx_BUCSR, "BUCSR");
+    register_e200_uro(env, SPR_Exxx_L1CFG0, "L1CFG0", l1cfg0);
+    register_e200_uro(env, SPR_Exxx_L1CFG1, "L1CFG1", l1cfg1);
+    register_e200_rw(env, SPR_Exxx_L1CSR0, "L1CSR0");
+    spr_register(env, SPR_Exxx_L1CSR1, "L1CSR1",
+                 SPR_NOACCESS, SPR_NOACCESS,
+                 &spr_read_generic, &spr_write_e200_l1csr1,
+                 0x00000000);
+    register_e200_rw(env, SPR_E200_L1FINV1, "L1FINV1");
+}
+
+/*
+ * Interrupt vectors of the IVOR cores: IVPR[0:15] || IVORn[16:27] || 0b0000
+ * (e200z4RM 1.3.3, Table 1-2).
+ */
+static void init_excp_e200_ivor(CPUPPCState *env)
+{
+#if !defined(CONFIG_USER_ONLY)
+    /* The reset PC is p_rstbase (e200z4RM Table 2-16); the board sets it */
+    env->excp_vectors[POWERPC_EXCP_RESET]    = 0x00000000;
+    env->excp_vectors[POWERPC_EXCP_CRITICAL] = 0x00000000;
+    env->excp_vectors[POWERPC_EXCP_MCHECK]   = 0x00000000;
+    env->excp_vectors[POWERPC_EXCP_DSI]      = 0x00000000;
+    env->excp_vectors[POWERPC_EXCP_ISI]      = 0x00000000;
+    env->excp_vectors[POWERPC_EXCP_EXTERNAL] = 0x00000000;
+    env->excp_vectors[POWERPC_EXCP_ALIGN]    = 0x00000000;
+    env->excp_vectors[POWERPC_EXCP_PROGRAM]  = 0x00000000;
+    env->excp_vectors[POWERPC_EXCP_FPU]      = 0x00000000;
+    env->excp_vectors[POWERPC_EXCP_SYSCALL]  = 0x00000000;
+    env->excp_vectors[POWERPC_EXCP_APU]      = 0x00000000;
+    env->excp_vectors[POWERPC_EXCP_DECR]     = 0x00000000;
+    env->excp_vectors[POWERPC_EXCP_FIT]      = 0x00000000;
+    env->excp_vectors[POWERPC_EXCP_WDT]      = 0x00000000;
+    env->excp_vectors[POWERPC_EXCP_DTLB]     = 0x00000000;
+    env->excp_vectors[POWERPC_EXCP_ITLB]     = 0x00000000;
+    env->excp_vectors[POWERPC_EXCP_DEBUG]    = 0x00000000;
+    env->excp_vectors[POWERPC_EXCP_SPEU]     = 0x00000000;
+    env->excp_vectors[POWERPC_EXCP_EFPDI]    = 0x00000000;
+    env->excp_vectors[POWERPC_EXCP_EFPRI]    = 0x00000000;
+    env->ivor_mask = 0x0000FFF0UL;
+    env->ivpr_mask = 0xFFFF0000UL;
+    env->hreset_vector = 0x00000000UL;
+#endif
+}
+
+/*
+ * Interrupt vectors of the e200z4251n3: IVPR[0:23] plus a fixed offset,
+ * no IVORs (MPC5744PRM 15.8.5.1-15.8.5.13). With no IVOR SPRs registered
+ * the offsets below stay the vector table.
+ */
+static void init_excp_e200_fixed(CPUPPCState *env)
+{
+#if !defined(CONFIG_USER_ONLY)
+    env->excp_vectors[POWERPC_EXCP_RESET]    = 0x00000000;
+    env->excp_vectors[POWERPC_EXCP_CRITICAL] = 0x00000000;
+    env->excp_vectors[POWERPC_EXCP_MCHECK]   = 0x00000010;
+    env->excp_vectors[POWERPC_EXCP_DSI]      = 0x00000020;
+    env->excp_vectors[POWERPC_EXCP_ISI]      = 0x00000030;
+    env->excp_vectors[POWERPC_EXCP_EXTERNAL] = 0x00000040;
+    env->excp_vectors[POWERPC_EXCP_ALIGN]    = 0x00000050;
+    env->excp_vectors[POWERPC_EXCP_PROGRAM]  = 0x00000060;
+    env->excp_vectors[POWERPC_EXCP_PERFM]    = 0x00000070;
+    env->excp_vectors[POWERPC_EXCP_SYSCALL]  = 0x00000080;
+    env->excp_vectors[POWERPC_EXCP_DEBUG]    = 0x00000090;
+    env->excp_vectors[POWERPC_EXCP_EFPDI]    = 0x000000A0;
+    env->excp_vectors[POWERPC_EXCP_EFPRI]    = 0x000000B0;
+    env->ivor_mask = 0x00000000UL;
+    env->ivpr_mask = 0xFFFFFF00UL;
+    env->hreset_vector = 0x00000000UL;
+#endif
+}
+
+/* SPRs of the two MMU cores, z446n3 and z760n3 */
+static void init_proc_e200_mmu(CPUPPCState *env, int tlb1_entries,
+                               uint32_t l1cfg0, uint32_t l1cfg1)
+{
+    uint32_t tlbncfg[2];
+    /*
+     * MMUCFG: RASIZE 32, NPIDS 1, PIDSIZE 8 bits, NTLBS 01, MAVN 1.0
+     * (e200z4RM Table 10-3)
+     */
+    uint32_t mmucfg = (32 << 17) | (1 << 11) | (7 << 6) | (1 << 2);
+
+    /* IVOR0-15 and IVOR32-34 (e200z4RM Table 2-15) */
+    register_BookE_sprs(env, 0x000000070000FFFFULL);
+    register_usprgh_sprs(env);
+    register_e200_common_sprs(env, l1cfg0, l1cfg1);
+    register_e200_ro(env, SPR_E200_DBERC0, "DBERC0", 0x00000000);
+    spr_register(env, SPR_Exxx_DBCNT, "DBCNT",
+                 SPR_NOACCESS, SPR_NOACCESS,
+                 &spr_read_generic, &spr_write_generic,
+                 0x00000000);
+    spr_register(env, SPR_MMUCSR0, "MMUCSR0",
+                 SPR_NOACCESS, SPR_NOACCESS,
+                 &spr_read_generic, &spr_write_booke206_mmucsr0,
+                 0x00000000);
+
+#if !defined(CONFIG_USER_ONLY)
+    /* TLB0 is absent; TLB1 is fully associative, 1 KB to 4 GB pages */
+    env->nb_pids = 1;
+    env->nb_ways = 2;
+    tlbncfg[0] = 0;
+    tlbncfg[1] = register_tlbncfg(tlb1_entries, 0x0, 0xB,
+                                  TLBnCFG_AVAIL | TLBnCFG_IPROT |
+                                  TLBnCFG_P2PSA, tlb1_entries);
+#endif
+    /* MAS0-MAS4 and MAS6 (e200z4RM Table 2-15) */
+    register_BookE206_sprs(env, 0x0000005F, tlbncfg, mmucfg);
+
+#if !defined(CONFIG_USER_ONLY)
+    env->nb_tlb = tlb1_entries;
+    env->tlb_type = TLB_MAS;
+#endif
+    env->dcache_line_size = 32;
+    env->icache_line_size = 32;
+    init_excp_e200_ivor(env);
+    ppce500_irq_init(env_archcpu(env));
+}
+
+static void init_proc_e200z446n3(CPUPPCState *env)
+{
+    /*
+     * No data cache. L1CFG1: 4 KB, 2 ways at reset, 32-byte lines,
+     * pseudo-round-robin, locking, error checking, set/way invalidate
+     * (e200z4RM Figure 9-7)
+     */
+    init_proc_e200_mmu(env, 16, 0x00000000, 0x08580804);
+}
+
+POWERPC_FAMILY(e200z446n3)(ObjectClass *oc, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(oc);
+    PowerPCCPUClass *pcc = POWERPC_CPU_CLASS(oc);
+
+    dc->desc = "e200z446n3 core";
+    pcc->init_proc = init_proc_e200z446n3;
+    pcc->check_pow = check_pow_hid0;
+    pcc->check_attn = check_attn_none;
+    pcc->insns_flags = PPC_INSNS_BASE | PPC_ISEL | PPC_WAIT |
+                       PPC_SPE | PPC_SPE_SINGLE |
+                       PPC_WRTEE | PPC_RFDI | PPC_RFMCI |
+                       PPC_CACHE | PPC_CACHE_LOCK | PPC_CACHE_ICBI |
+                       PPC_CACHE_DCBZ |
+                       PPC_MEM_TLBSYNC | PPC_TLBIVAX | PPC_MEM_SYNC |
+                       PPC_MEM_EIEIO;
+    pcc->insns_flags2 = PPC2_BOOKE206 | PPC2_ATOMIC_ISA206 |
+                        PPC2_VLE | PPC2_EFPU2;
+    /* e200z4RM Table 2-1 */
+    pcc->msr_mask = (1ull << MSR_UCLE) |
+                    (1ull << MSR_SPE) |
+                    (1ull << MSR_POW) |
+                    (1ull << MSR_CE) |
+                    (1ull << MSR_EE) |
+                    (1ull << MSR_PR) |
+                    (1ull << MSR_FP) |
+                    (1ull << MSR_ME) |
+                    (1ull << MSR_FE0) |
+                    (1ull << MSR_DE) |
+                    (1ull << MSR_FE1) |
+                    (1ull << MSR_IR) |
+                    (1ull << MSR_DR) |
+                    (1ull << MSR_RI);
+    pcc->mmu_model = POWERPC_MMU_BOOKE206;
+    pcc->excp_model = POWERPC_EXCP_BOOKE;
+    pcc->bus_model = PPC_FLAGS_INPUT_BookE;
+    pcc->bfd_mach = bfd_mach_ppc_860;
+    pcc->flags = POWERPC_FLAG_SPE | POWERPC_FLAG_CE |
+                 POWERPC_FLAG_DE | POWERPC_FLAG_BUS_CLK |
+                 POWERPC_FLAG_E200;
+}
+
+static void init_proc_e200z760n3(CPUPPCState *env)
+{
+    /*
+     * 16 KB I and D caches (AN4802 Table 5); the exact L1CFGn encodings
+     * come with the SPE2 milestone (Q11), from e200z760RM ch. 8.
+     */
+    init_proc_e200_mmu(env, 64, 0x00000000, 0x00000000);
+}
+
+POWERPC_FAMILY(e200z760n3)(ObjectClass *oc, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(oc);
+    PowerPCCPUClass *pcc = POWERPC_CPU_CLASS(oc);
+
+    dc->desc = "e200z760n3 core";
+    pcc->init_proc = init_proc_e200z760n3;
+    pcc->check_pow = check_pow_hid0;
+    pcc->check_attn = check_attn_none;
+    pcc->insns_flags = PPC_INSNS_BASE | PPC_ISEL | PPC_WAIT |
+                       PPC_SPE | PPC_SPE_SINGLE |
+                       PPC_WRTEE | PPC_RFDI | PPC_RFMCI |
+                       PPC_CACHE | PPC_CACHE_LOCK | PPC_CACHE_ICBI |
+                       PPC_CACHE_DCBZ |
+                       PPC_MEM_TLBSYNC | PPC_TLBIVAX | PPC_MEM_SYNC |
+                       PPC_MEM_EIEIO;
+    pcc->insns_flags2 = PPC2_BOOKE206 | PPC2_ATOMIC_ISA206 |
+                        PPC2_VLE | PPC2_EFPU2 | PPC2_SPE2;
+    pcc->msr_mask = (1ull << MSR_UCLE) |
+                    (1ull << MSR_SPE) |
+                    (1ull << MSR_POW) |
+                    (1ull << MSR_CE) |
+                    (1ull << MSR_EE) |
+                    (1ull << MSR_PR) |
+                    (1ull << MSR_FP) |
+                    (1ull << MSR_ME) |
+                    (1ull << MSR_FE0) |
+                    (1ull << MSR_DE) |
+                    (1ull << MSR_FE1) |
+                    (1ull << MSR_IR) |
+                    (1ull << MSR_DR) |
+                    (1ull << MSR_RI);
+    pcc->mmu_model = POWERPC_MMU_BOOKE206;
+    pcc->excp_model = POWERPC_EXCP_BOOKE;
+    pcc->bus_model = PPC_FLAGS_INPUT_BookE;
+    pcc->bfd_mach = bfd_mach_ppc_860;
+    pcc->flags = POWERPC_FLAG_SPE | POWERPC_FLAG_CE |
+                 POWERPC_FLAG_DE | POWERPC_FLAG_BUS_CLK |
+                 POWERPC_FLAG_E200;
+}
+
+/*
+ * The MPC5744P core: the SPRs of MPC5744PRM Table 7-2 only (no IVORs,
+ * TCR, TSR, DEC, SPRG4-9). The MPU (MAS0-3, MPU0CSR0, MPU0CFG) is storage
+ * until Q4 and memory is untranslated (POWERPC_MMU_REAL) until then.
+ */
+static void init_proc_e200z4251n3(CPUPPCState *env)
+{
+    spr_register(env, SPR_BOOKE_CSRR0, "CSRR0",
+                 SPR_NOACCESS, SPR_NOACCESS,
+                 &spr_read_generic, &spr_write_generic,
+                 0x00000000);
+    spr_register(env, SPR_BOOKE_CSRR1, "CSRR1",
+                 SPR_NOACCESS, SPR_NOACCESS,
+                 &spr_read_generic, &spr_write_generic,
+                 0x00000000);
+    register_e200_rw(env, SPR_BOOKE_DEAR, "DEAR");
+    register_e200_rw(env, SPR_BOOKE_ESR, "ESR");
+    spr_register(env, SPR_BOOKE_IVPR, "IVPR",
+                 SPR_NOACCESS, SPR_NOACCESS,
+                 &spr_read_generic, &spr_write_excp_prefix,
+                 0x00000000);
+    spr_register(env, SPR_BOOKE_PID, "PID0",
+                 SPR_NOACCESS, SPR_NOACCESS,
+                 &spr_read_generic, &spr_write_booke_pid,
+                 0x00000000);
+    spr_register(env, SPR_USPRG0, "USPRG0",
+                 &spr_read_generic, &spr_write_generic,
+                 &spr_read_generic, &spr_write_generic,
+                 0x00000000);
+    spr_register(env, SPR_BOOKE_DBSR, "DBSR",
+                 SPR_NOACCESS, SPR_NOACCESS,
+                 &spr_read_generic, &spr_write_clear,
+                 0x10000000);
+    register_e200_rw(env, SPR_BOOKE_DBCR0, "DBCR0");
+    register_e200_rw(env, SPR_BOOKE_DBCR1, "DBCR1");
+    register_e200_rw(env, SPR_BOOKE_DBCR2, "DBCR2");
+    register_e200_rw(env, SPR_BOOKE_IAC1, "IAC1");
+    register_e200_rw(env, SPR_BOOKE_IAC2, "IAC2");
+    register_e200_rw(env, SPR_BOOKE_DAC1, "DAC1");
+    register_e200_rw(env, SPR_BOOKE_DAC2, "DAC2");
+    register_e200_rw(env, SPR_BOOKE_DSRR0, "DSRR0");
+    register_e200_rw(env, SPR_BOOKE_DSRR1, "DSRR1");
+    register_e200_common_sprs(env,
+                              0x00000000,  /* L1CFG0: probe on the board */
+                              0x00000000); /* L1CFG1: probe on the board */
+    register_e200_uro(env, SPR_TIR, "TIR", 0x00000000);
+    spr_register(env, SPR_Exxx_NPIDR, "NPIDR",
+                 &spr_read_generic, &spr_write_generic,
+                 &spr_read_generic, &spr_write_generic,
+                 0x00000000);
+    register_e200_rw(env, SPR_E200_DAC3, "DAC3");
+    register_e200_rw(env, SPR_E200_DAC4, "DAC4");
+    register_e200_rw(env, SPR_E200_DBCR7, "DBCR7");
+    register_e200_rw(env, SPR_E200_DBCR8, "DBCR8");
+    register_e200_rw(env, SPR_E200_DDEAR, "DDEAR");
+    register_e200_rw(env, SPR_E200_DVC1U, "DVC1U");
+    register_e200_rw(env, SPR_E200_DVC2U, "DVC2U");
+    register_e200_ro(env, SPR_E200_EDBRAC0, "EDBRAC0", 0x00000000);
+    register_e200_rw(env, SPR_BOOKE_MAS0, "MAS0");
+    register_e200_rw(env, SPR_BOOKE_MAS1, "MAS1");
+    register_e200_rw(env, SPR_BOOKE_MAS2, "MAS2");
+    register_e200_rw(env, SPR_BOOKE_MAS3, "MAS3");
+    /* MPU0CFG, DMEMCFG0, MMUCFG, SIR: values from the board probe (Q4) */
+    register_e200_ro(env, SPR_E200_MPU0CFG, "MPU0CFG", 0x00000000);
+    register_e200_ro(env, SPR_E200_DMEMCFG0, "DMEMCFG0", 0x00000000);
+    register_e200_ro(env, SPR_MMUCFG, "MMUCFG", 0x00000000);
+    register_e200_uro(env, SPR_E200_SIR, "SIR", 0x00000000);
+    register_e200_rw(env, SPR_E200_MPU0CSR0, "MPU0CSR0");
+    register_e200_rw(env, SPR_Exxx_L1FINV0, "L1FINV0");
+
+    env->dcache_line_size = 32;
+    env->icache_line_size = 32;
+    init_excp_e200_fixed(env);
+    ppce500_irq_init(env_archcpu(env));
+}
+
+POWERPC_FAMILY(e200z4251n3)(ObjectClass *oc, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(oc);
+    PowerPCCPUClass *pcc = POWERPC_CPU_CLASS(oc);
+
+    dc->desc = "e200z4251n3 core";
+    pcc->init_proc = init_proc_e200z4251n3;
+    pcc->check_pow = check_pow_hid0;
+    pcc->check_attn = check_attn_none;
+    pcc->insns_flags = PPC_INSNS_BASE | PPC_ISEL | PPC_WAIT |
+                       PPC_SPE_SINGLE |
+                       PPC_WRTEE | PPC_RFDI | PPC_RFMCI |
+                       PPC_CACHE | PPC_CACHE_LOCK | PPC_CACHE_ICBI |
+                       PPC_CACHE_DCBZ | PPC_MEM_SYNC | PPC_MEM_EIEIO;
+    pcc->insns_flags2 = PPC2_ATOMIC_ISA206 | PPC2_VLE | PPC2_VLE_ONLY |
+                        PPC2_EFPU2 | PPC2_LSP;
+    /*
+     * MPC5744PRM 15.x MSR table: no UCLE, adds PMM. MSR[SPV] (bit 38) has
+     * no effect on this core (15.8.2) and QEMU would read it as SPE, which
+     * means 64-bit GPRs, so it stays out of the mask until Q5.
+     */
+    pcc->msr_mask = (1ull << MSR_POW) |
+                    (1ull << MSR_CE) |
+                    (1ull << MSR_EE) |
+                    (1ull << MSR_PR) |
+                    (1ull << MSR_FP) |
+                    (1ull << MSR_ME) |
+                    (1ull << MSR_FE0) |
+                    (1ull << MSR_DE) |
+                    (1ull << MSR_FE1) |
+                    (1ull << MSR_IR) |
+                    (1ull << MSR_DR) |
+                    (1ull << MSR_PMM) |
+                    (1ull << MSR_RI);
+    pcc->mmu_model = POWERPC_MMU_REAL;
+    pcc->excp_model = POWERPC_EXCP_BOOKE;
+    pcc->bus_model = PPC_FLAGS_INPUT_BookE;
+    pcc->bfd_mach = bfd_mach_ppc_860;
+    pcc->flags = POWERPC_FLAG_CE | POWERPC_FLAG_DE | POWERPC_FLAG_PMM |
+                 POWERPC_FLAG_BUS_CLK | POWERPC_FLAG_E200;
+}
+
 enum fsl_e500_version {
     fsl_e500v1,
     fsl_e500v2,

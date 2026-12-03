@@ -320,14 +320,22 @@ each core's SPR list from its manual. Feature flags select the units:
 | Flag | z4251n3 | z446n3 | z760n3 |
 | --- | --- | --- | --- |
 | `PPC2_VLE` (new) | yes | yes | yes |
-| `PPC2_BOOKE_FIXED` (new: fixed-length encodings allowed) | no | yes | yes |
+| `PPC2_VLE_ONLY` (new: no fixed-length Book E encodings) | yes | no | no |
 | `PPC_SPE` | no | yes | yes |
 | `PPC2_SPE2` (new) | no | no | yes |
 | `PPC2_EFPU2` (new) | yes | yes | yes |
-| `PPC2_EFPU2_VEC` (new: `evfs*`) | no | yes | yes |
+| `POWERPC_FLAG_SPE` (64-bit GPRs, so `evfs*` vector EFPU2) | no | yes | yes |
 | `PPC2_LSP` (new) | yes | no | no |
-| MMU model | `POWERPC_MMU_E200_MPU` (new) | `POWERPC_MMU_BOOKE206`, 16-entry TLB1 | `POWERPC_MMU_BOOKE206`, 64 entries |
-| Exception model | `POWERPC_EXCP_E200` fixed offsets | `POWERPC_EXCP_E200` IVORs | `POWERPC_EXCP_E200` IVORs |
+| `POWERPC_FLAG_E200` (new: e200 alignment rules, D4) | yes | yes | yes |
+| MMU model | `POWERPC_MMU_REAL` until Q4, then `POWERPC_MMU_E200_MPU` (new) | `POWERPC_MMU_BOOKE206`, 16-entry TLB1, no TLB0 | `POWERPC_MMU_BOOKE206`, 64 entries, no TLB0 |
+| Exception model | Book E delivery, fixed offsets as the vector table; `POWERPC_EXCP_E200` in Q4 | Book E delivery, IVORs | Book E delivery, IVORs |
+
+As built in Q1: the e200z4251n3 registers exactly the SPRs of MPC5744PRM
+Table 7-2 (no IVORs, TCR, TSR, DEC or SPRG4-9) and leaves MSR[SPV] out of
+its MSR mask, because QEMU reads MSR bit 38 as SPE, which implies 64-bit
+GPRs (revisit in Q5). PVR[0:15] comes from the manuals (0x8155 for z446n3,
+0x8163 for z760n3); the z4251n3 value 0x8150 is a placeholder, and
+PVR[16:31] and SVR are 0 until the board probe.
 
 `devkit-mpc5744p` defaults to `e200z4251n3` and accepts the other two with
 `-cpu`. `e200-test` (Q1) accepts all three. PVR, SVR and PIR values come
@@ -797,11 +805,14 @@ Exit: `qemu-system-ppc -M none` builds and the stock ppc tests pass.
       TLB entry 0 (10.6.7), IVOR exception model (D4), Book E timers via
       `ppc_booke_timers_init`, SPE 1.1 and EFPU2 flags (still running the
       e500 SPE code until Q5).
-- [ ] `e200z4251n3` class with its SPRs (Table 7-2), fixed-offset vectors
+- [x] `e200z4251n3` class with its SPRs (Table 7-2), fixed-offset vectors
       (15.8.5), no timebase. Not usable before Q3, since it has no Book E.
-- [ ] `e200z760n3` class: SPRs from e200z760RM, 64-entry TLB, flags with
-      `PPC2_SPE2` (SPE2 rows raise illegal until Q11).
-- [ ] Remove the dangling `e200` alias or point it at `e200z4251n3`.
+      Q4 must give it a timebase-free `mftb`/TBL path: the generic TBL/TBU
+      SPRs are registered for every CPU and expect a `tb_env`.
+- [x] `e200z760n3` class: SPRs from e200z760RM, 64-entry TLB, flags with
+      `PPC2_SPE2` (SPE2 rows raise illegal until Q11). Its L1CFGn values
+      and any SPR differences from the z446n3 are filled in Q11.
+- [x] Remove the dangling `e200` alias or point it at `e200z4251n3`.
 - [ ] `e200-test` machine: RAM, the test device, a trivial UART, any of the
       three CPUs. It stays after Q2, as the machine for LLVM test runs and
       the D11 tests.

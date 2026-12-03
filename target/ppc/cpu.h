@@ -2370,6 +2370,38 @@ void ppc_compat_add_property(Object *obj, const char *name,
 #define SPR_604_HID15         (0x3FF)
 #define SPR_E500_SVR          (0x3FF)
 
+/*
+ * e200z4/z7 SPRs that QEMU had no name for (e200 fork only).
+ * Numbers from e200z4RM Table 2-15 and MPC5744PRM Table 7-2.
+ */
+#define SPR_E200_DBCR4        (0x233)
+#define SPR_E200_DBCR5        (0x234)
+#define SPR_E200_IAC5         (0x235)
+#define SPR_E200_IAC6         (0x236)
+#define SPR_E200_IAC7         (0x237)
+#define SPR_E200_IAC8         (0x238)
+#define SPR_E200_DBERC0       (0x239)
+#define SPR_E200_DDAM         (0x240)
+#define SPR_E200_DAC3         (0x250)
+#define SPR_E200_DAC4         (0x251)
+#define SPR_E200_DBCR7        (0x254)
+#define SPR_E200_DBCR8        (0x255)
+#define SPR_E200_DDEAR        (0x258)
+#define SPR_E200_DVC1U        (0x259)
+#define SPR_E200_DVC2U        (0x25A)
+#define SPR_E200_DBCR6        (0x25B)
+#define SPR_E200_EDBRAC0      (0x27E)
+#define SPR_E200_MPU0CFG      (0x2B4)
+#define SPR_E200_DMEMCFG0     (0x2B6)
+#define SPR_E200_L1FINV1      (0x3BF)
+#define SPR_E200_DEVENT       (0x3CF)
+#define SPR_E200_SIR          (0x3E0)
+#define SPR_E200_MPU0CSR0     (0x3F6)
+
+/* e200 L1CSR1 bits that clear themselves (e200z4RM Table 9-2) */
+#define L1CSR1_E200_ICINV     0x00000002
+#define L1CSR1_E200_ICLFC     0x00000100
+
 /* Disable MAS Interrupt Updates for Hypervisor */
 #define EPCR_DMIUH            (1 << 22)
 /* Disable Guest TLB Management Instructions */
@@ -2610,6 +2642,20 @@ enum {
     PPC2_PPE42X        = 0x0000000000100000ULL,
     /* PPE42XM instructions                                                  */
     PPC2_PPE42XM       = 0x0000000000200000ULL,
+    /*
+     * e200 fork only. These record what each e200 core has; the decoders
+     * that use them arrive with their milestones (plans/qemu-mpc5744p.md).
+     */
+    /* VLE category (VLEPEM)                                                 */
+    PPC2_VLE           = 0x0000000000400000ULL,
+    /* No fixed-length Book E encodings: VLE only (MPC5744PRM 2.10.1)       */
+    PPC2_VLE_ONLY      = 0x0000000000800000ULL,
+    /* Embedded floating point version 2 (e200z4RM ch. 6)                   */
+    PPC2_EFPU2         = 0x0000000001000000ULL,
+    /* Signal processing extension version 2 (SPE2PIM)                      */
+    PPC2_SPE2          = 0x0000000002000000ULL,
+    /* Lightweight signal processing (AN4802 Table 4)                       */
+    PPC2_LSP           = 0x0000000004000000ULL,
 
 #define PPC_TCG_INSNS2 (PPC2_BOOKE206 | PPC2_VSX | PPC2_PRCNTL | PPC2_DBRX | \
                         PPC2_ISA205 | PPC2_ISA207 | PPC2_PERM_ISA206 | \
@@ -2618,7 +2664,8 @@ enum {
                         PPC2_FP_CVT_S64 | PPC2_TM | PPC2_PM_ISA206 | \
                         PPC2_ISA300 | PPC2_ISA310 | PPC2_MEM_LWSYNC | \
                         PPC2_BCDA_ISA206 | PPC2_PPE42 | PPC2_PPE42X | \
-                        PPC2_PPE42XM)
+                        PPC2_PPE42XM | PPC2_VLE | PPC2_VLE_ONLY | \
+                        PPC2_EFPU2 | PPC2_SPE2 | PPC2_LSP)
 };
 
 /*****************************************************************************/
