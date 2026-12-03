@@ -7,6 +7,8 @@ This file is the plan of record for the emulator. The emulator exists for
 serial round-trip testing: host-side tests talk to the firmware over the
 board's serial bus, and QEMU exposes that bus as a virtual serial port so
 the same tests run unchanged against QEMU and the real DEVKIT (D13, S1-S4).
+Every other bus of the chip reaches a host process the same way (D14, S3,
+S5).
 
 The plan supersedes the first draft in
 `llvm-project/plans/qemu-mpc5744p.md` (abcd60925e2b), which it re-checks
@@ -24,8 +26,9 @@ intrinsics and the SPE2 encoding decision).
 - Reference map
 - The hardware
 - Where QEMU stands
-- Architecture decisions D1-D13 (D13: serial round-trip testing)
-- Milestones Q0-Q13, serial track S1-S4
+- Architecture decisions D1-D14 (D13: serial round-trip testing; D14: host
+  bridges for the other buses)
+- Milestones Q0-Q14, serial track S1-S5
 - Peripheral coverage
 - Testing T1-T11
 - Status
@@ -41,7 +44,9 @@ intrinsics and the SPE2 encoding decision).
    as a virtual serial port (a pty with a stable path), so one test suite
    runs unchanged against the board and against QEMU and their transcripts
    can be compared byte for byte. The same holds for LINFlexD_0, LIN and
-   CAN (SocketCAN). Goals 1-5 serve this one (D13, S1-S4, T11).
+   CAN (SocketCAN), and for the chip's other buses: SPI, Ethernet (a host
+   tap device), FlexRay, SENT and Zipwire (D14). Goals 1-5 serve this one
+   (D13, D14, S1-S5, T11).
 1. A QEMU machine `devkit-mpc5744p` boots the unmodified flash image of an
    NXP DEVKIT-MPC5744P program (RCHW boot header, startup, interrupts,
    peripherals) and runs the 20 examples in
@@ -272,6 +277,17 @@ No such chip exists; the machine says so in its help text.
     reports breaks the other way (`include/chardev/char.h`).
   - `can-host-socketcan` joins a `can-bus` to a host SocketCAN interface
     (`net/can/can_socketcan.c`), real (`can0`) or virtual (`vcan0`).
+  - NIC backends join an emulated MAC to a host tap device
+    (`net/tap-linux.c`), user-mode networking (`net/slirp.c`) or another
+    QEMU (`net/stream.c`, `net/dgram.c`). `hw/net/imx_fec.c`
+    (`TYPE_IMX_ENET`) maps its registers `DEVICE_NATIVE_ENDIAN` and reads
+    buffer descriptors in host byte order (`imx_enet_read_bd`). The
+    MPC5744P ENET's descriptors are big-endian: ECR[DBSWP] resets to 0 and
+    must not be changed (MPC5744PRM 53.4.5, 53.5.13).
+  - Nothing for SPI, FlexRay, SENT or Zipwire. SSI devices (`hw/ssi/`)
+    talk only to other emulated devices, and QEMU has no FlexRay, SENT or
+    SIPI/LFAST code. Linux has no virtual interface for any of them
+    (`spidev` needs a real controller).
   - Record/replay (`-icount ...,rr=record|replay`) covers chardev input, so
     a failing serial session can be replayed exactly.
 - **Reusable:** Book E exception delivery (`powerpc_excp_booke`), the Book E
@@ -434,8 +450,11 @@ ISI/DSI with the ESR bits of 15.8.5.3/15.8.5.4.
 - `hw/ppc/mpc5744p_soc.c` (`TYPE_MPC5744P_SOC`) owns the CPU, memories and
   peripherals. `hw/ppc/devkit_mpc5744p.c` is the board: 40 MHz XOSC,
   `serial0` = LINFlexD_1 (USB virtual COM port), `serial1` = LINFlexD_0, LED
-  and button GPIOs, one `can-bus` for the three FlexCANs, SPI jumper wiring.
-  The backends for round-trip testing are in D13.
+  and button GPIOs, `canbus0`-`canbus2` links for the three FlexCANs (one
+  shared bus unless the command line splits them), SPI jumper wiring, and
+  the D14 backends: `-nic` for ENET_0, chardevs for DSPI, SRX and SIPI, a
+  `flexray-bus` link. The backends for round-trip testing are in D13 and
+  D14.
 - Memory regions follow Table 5-1/5-4. Code flash, data flash and UTEST are
   ROM devices (`romd`) behind the C55FMC model, so reads are fast and
   program/erase goes through the controller. Mirrors are aliases. SRAM and
@@ -469,7 +488,7 @@ ISI/DSI with the ESR bits of 15.8.5.3/15.8.5.4.
   transitions complete at once, PLL and oscillators report locked or stable,
   cache invalidate bits self-clear.
 - **F (functional).** Real behaviour with timers, interrupts, DMA requests,
-  chardevs, GPIO lines or `can-bus`.
+  chardevs, GPIO lines, `can-bus`, NIC backends or `flexray-bus`.
 - Access sizes follow `mpc5744p_access_rules.tsv` (and the per-register
   rules of 52.3.4.7 for LINFlexD BDRL/BDRM). A forbidden width is a transfer
   error (D4), as on the chip; `-global mpc5744p-soc.strict-access=off` turns
@@ -701,7 +720,8 @@ virtual serial port that host tools open like the physical one.
   | FlexCAN CAN_0-2 | USB-CAN adapter as SocketCAN `can0` | `can-bus` plus `can-host-socketcan,if=vcan0` |
 
   Either way host tools see a tty (pyserial, minicom, FreeMASTER-style
-  monitors) or a SocketCAN interface (`candump`, python-can).
+  monitors) or a SocketCAN interface (`candump`, python-can). The other
+  buses follow the same rule (D14).
 - **Line settings follow the guest.** LINFlexD computes the baud rate from
   LINIBRR/LINFBRR and its input clock (Clock framework, D7), and word
   length, parity and stop bits from UARTCR. On every change it calls
@@ -733,7 +753,8 @@ virtual serial port that host tools open like the physical one.
   LINFlexD_0 pins, QEMU and the DEVKIT talk across a real wire. Two QEMU
   instances talk over a socket chardev.
 - **Harness.** `tests/serial-roundtrip/` in the fork, Python with pyserial
-  (python-can for CAN). Each test is written once against a target
+  (python-can for CAN, scapy for Ethernet, `busproto.py` for the D14
+  socket protocols). Each test is written once against a target
   interface:
   - `board`: flash with `osf flash <elf>`, open the OpenSDA port, reset
     (method in Open items), read LEDs through the firmware.
@@ -761,15 +782,72 @@ virtual serial port that host tools open like the physical one.
   Timing is reported with a tolerance, not asserted, until S2 has checked
   the clock and UART timing model against the board.
 
+### D14. Host bridges for the other buses
+
+Every off-chip bus of the MPC5744P reaches a host process, so D13's rule
+(one test, two targets) covers more than the UART, LIN and CAN. Where Linux
+has an interface for the bus, QEMU joins it, and host tools use it exactly
+as they use the board through an adapter: a pty for the UART, SocketCAN for
+CAN, a tap device for Ethernet. Where QEMU has no host backend for the bus
+(SPI, LIN, FlexRay, SENT, Zipwire), QEMU speaks a framed protocol on a
+chardev or socket, and a
+Python peer in `tests/serial-roundtrip/` plays the other node. The MPC5744P
+has no I2C and no PSI5 (Table 5-1).
+
+| Bus | Module (base, RM ch.) | QEMU side | Linux host side | Real DEVKIT side |
+| --- | --- | --- | --- | --- |
+| UART, LIN | LINFlexD_0/1 (52) | D13 | pty; LIN frame protocol on a socket | `/dev/ttyACM<n>`, USB-UART, USB-LIN |
+| CAN | CAN_0-2 (45) | `can-bus` objects on the board's `canbus0`-`canbus2`, `can-host-socketcan` | `vcan0`-`vcan2`, or one `vcan0` for all three | USB-CAN adapter as `can0` |
+| Ethernet | ENET_0 (0xFC0B0000, 53) | `imx_fec.c` ENET with big-endian registers and descriptors, MII PHY, `-nic`/`-netdev` | `tap0` (`-netdev tap,ifname=tap0,script=no,downscript=no`); `-netdev user` without root; `-netdev stream`/`dgram` between two QEMUs | PHY and connector, if the board brings them out (Open items) |
+| SPI | DSPI_0-3 (49) | an `spi-chardev` SSI slave per chip select forwards each frame on a chardev; a DSPI in slave mode takes frames from its chardev | Python SPI peer | USB-SPI adapter as master for DSPI slave tests; DSPI_1-DSPI_2 jumpers |
+| FlexRay | FLEXRAY_0 (0xFFE50000, 50; protocol 2.1 Rev A, channels A and B) | new `flexray-bus` object (modelled on `can-bus`) carrying frames by cycle and slot in virtual time; `flexray-host-socket` backend | Python node: the second coldstart node, sending in its own slots | FlexRay interface with a Linux API (Open items) |
+| SENT | SRX_0/1 (0xFFE5C000, 0xFBE5C000, 51; SAE J2716, receive only) | one chardev per SRX; each message as a tick period and its pulse widths in ticks | Python SENT sensor model | a SENT source wired to SENT_RX (Open items) |
+| Zipwire | SIPI_0, LFAST_0 (0xFFFD0000, 0xFFFD8000, 47-48) | SIPI frames (8-, 16- and 32-bit read and write, ID request, trigger, channel 2 streaming) on a socket chardev; LFAST as link state only | Python initiator, and a target with its own memory; or a second QEMU | second Zipwire device (Open items) |
+
+- **One framing.** The LIN, SPI, SENT and Zipwire chardev protocols and
+  the FlexRay socket share one frame layout: length, bus type, channel,
+  virtual timestamp in ns, payload, CRC-16. It is documented in
+  `docs/system/ppc/devkit-mpc5744p.rst` (Q12) and implemented once, in
+  `tests/serial-roundtrip/busproto.py`.
+- **Peers act ahead, as the hardware does.** No host reply has to arrive
+  within one guest instruction:
+  - An SPI slave shifts out data it already holds. The host peer queues
+    its next reply words; with none queued, MISO reads as `spi-idle`
+    (default all ones) and the model logs it.
+  - A FlexRay node fills its message buffers before its slot. The host
+    node sends slot contents in advance, and QEMU transmits them when the
+    schedule, which runs in virtual time, reaches that slot.
+  - SIPI has its own response timeouts (ch. 47). They count in virtual
+    time, so a slow host gives the same timeout error the chip would.
+- **Error injection.** Each protocol carries what the bus can get wrong:
+  CAN error frames, SENT pulse-width, CRC and pause errors, FlexRay
+  syntax and CRC errors, SIPI CRC and timeout errors. The models report them
+  through the status bits the RM gives, so firmware error paths can be
+  tested in QEMU.
+- **Host setup.** `tests/serial-roundtrip/host-setup.sh` runs once per boot
+  as root. It creates `vcan0`-`vcan2` and a `tap0` owned by the user (`ip
+  tuntap add dev tap0 mode tap user <user>`), so test runs need no
+  privileges. `-netdev user` and the socket protocols need no setup.
+- **Two QEMUs.** Every bridge also joins two QEMU instances: a shared
+  `vcan`, `-netdev stream` (one side listening), or the socket protocols
+  with one side listening. So firmware pairs (SPI master and slave,
+  FlexRay nodes, Zipwire initiator and target) run without a board.
+- **Board in the loop.** Where an adapter exists, QEMU can share a wire with
+  the board: `cangw` rules (module `can-gw`) forward `vcan0` to `can0` and
+  back, and `tap0` bridged to the host NIC cabled to the board's Ethernet.
+- **Time base.** As in D13: real time for host round trips; `-icount` with
+  socket peers and a recorded session for deterministic CI.
+
 ## Milestones
 
 Each milestone ends with its exit test passing and the Status table
 updated. Q-numbers avoid confusion with the LLVM plan's M-numbers.
 
-Three tracks run in parallel after Q3: the SoC track (Q6-Q10), the SPE
-track (Q5, Q11) and the serial round-trip track (S1-S4), which starts as
-soon as a VLE image can echo bytes (S1) and grows as the SoC track adds
-clocks, interrupts and DMA. Q4 needs Q3; Q12 needs all three tracks.
+Three tracks run in parallel after Q3: the SoC track (Q6-Q10, Q14), the
+SPE track (Q5, Q11) and the serial round-trip track (S1-S5), which starts
+as soon as a VLE image can echo bytes (S1) and grows as the SoC track adds
+clocks, interrupts, DMA and buses. Q4 needs Q3; Q12 needs all three tracks,
+except Q14 and S5, which the LLVM integration does not use.
 
 | Milestone | Needs |
 | --- | --- |
@@ -781,10 +859,12 @@ clocks, interrupts and DMA. Q4 needs Q3; Q12 needs all three tracks.
 | Q5 EFPU2 and SPE 1.1 engine | Q1 (Q3 for VLE tests) |
 | Q6-Q10 SoC peripherals | Q4 |
 | Q11 SPE2 and `e200z760n3` | Q5 |
+| Q14 Ethernet, FlexRay, SENT, Zipwire | Q7, Q8 |
 | S1 First serial round trip | Q2, Q3 |
 | S2 Line settings and timing | S1, Q6 |
-| S3 Interrupt, DMA, LIN and CAN round trips | S2, Q7, Q8 |
+| S3 Interrupt, DMA, LIN, CAN and SPI round trips | S2, Q7, Q8 |
 | S4 Feature round trips (board vs QEMU) | S1, Q4, Q5 |
+| S5 Ethernet, FlexRay, SENT and Zipwire round trips | S3, Q14 |
 | Q12 Tooling, LLVM integration | Q5, Q10, Q11, S3, S4 |
 | Q13 Later | - |
 
@@ -952,10 +1032,15 @@ Exit: `Hello_World_PLL_Interrupt`, `LP_STOP_MPC5744P` and
 - [ ] eDMA DMA_0 (F, ch. 22): 32 channels, TCDs, minor/major loops,
       linking, scatter-gather, interrupts; DMAMUX_0/1 (F, ch. 23).
 - [ ] DSPI_0-3 (F, ch. 49): master/slave, PUSHR/POPR FIFOs, DMA, SSI bus;
-      DSPI_1 wired to DSPI_2 like the example's jumpers (`spi-jumpers=on`).
+      DSPI_1 wired to DSPI_2 like the example's jumpers (`spi-jumpers=on`);
+      `spi-chardev` and the slave-mode chardev input for a host SPI peer
+      (D14).
 - [ ] FlexCAN CAN_0-2 (F, ch. 45) from `hw/net/can/flexcan.c`: big-endian
       registers, the MPC5744P message-buffer count and RAM layout, MB lock
-      rules (45.4.6.3), on one `can-bus` that a host SocketCAN can join.
+      rules (45.4.6.3), the module clock from the Clock framework instead of
+      the i.MX CCM link that `flexcan_realize` requires; linked through the
+      board's `canbus0`-`canbus2` (one shared bus by default), which a host
+      SocketCAN joins (D14).
 
 Exit: `LINFlexD_UART`, `LINFlexD_LIN_Master`/`Slave` (two instances),
 `eDMA`, `SPI`, `SPI_DMA`, `FlexCAN` and `XBIC_DMA` (XBIC as R) run.
@@ -1010,6 +1095,37 @@ Exit: every row of `spe2-encodings.tsv` decodes (T1 against `llvm-objdump`)
 and passes T9; the LLVM fork's SPE2 intrinsic tests, compiled and run on
 `e200-test`, match the Python model.
 
+### Q14: Ethernet, FlexRay, SENT, Zipwire
+
+None of the 20 examples uses these modules. They are here so every bus of
+the chip reaches the host (D14).
+
+- [ ] ENET_0 (F, ch. 53) from `hw/net/imx_fec.c`: big-endian registers and
+      buffer descriptors (53.4.5, 53.5.13), the MPC5744P interrupt lines, an
+      MII PHY, the IEEE 1588 timer in virtual time; `-nic`/`-netdev` on the
+      board.
+- [ ] FLEXRAY_0 (F at frame level, ch. 50): `flexray-bus` and
+      `flexray-host-socket` (D14); POC states, coldstart with one other
+      node, static and dynamic segments, message buffers, receive FIFOs,
+      interrupts. Symbol windows and electrical wakeup are not modelled and
+      log `LOG_UNIMP`.
+- [ ] SRX_0/1 (F, ch. 51): per-channel tick calibration and drift
+      compensation, fast and slow serial messages, 4-bit CRC (legacy and
+      recommended) and 6-bit enhanced CRC, the SAE diagnostics from injected
+      pulse errors, the fast-message FIFO, DMA and interrupts; chardev input
+      (D14).
+- [ ] SIPI_0 (F, ch. 47) and LFAST_0 (S, ch. 48): SIPI initiator and target
+      over the D14 socket protocol, all four channels with channel 2
+      streaming, CRC and timeout errors in virtual time; LFAST link state,
+      ping and PLL lock only.
+- [ ] Python peers for each bus in `tests/serial-roundtrip/busproto.py`;
+      one qtest per module (T4).
+
+Exit: for each bus, a two-QEMU test and a host-peer test pass: Ethernet
+frames echoed through `tap0` and through `-netdev stream`, FlexRay frames in
+static and dynamic slots with the Python node, SENT messages and injected
+errors reported as sent, and SIPI reads and writes of the peer's memory.
+
 ### S1: First serial round trip
 
 - [ ] `devkit-mpc5744p` documents the round-trip setup: `serial0` on
@@ -1043,7 +1159,7 @@ Exit: the sweep passes on both targets; a deliberately wrong host baud rate
 fails on the board and, with `line-check=error`, fails the same way in
 QEMU.
 
-### S3: Interrupt, DMA, LIN and CAN round trips
+### S3: Interrupt, DMA, LIN, CAN and SPI round trips
 
 - [ ] Interrupt-driven and DMA-driven builds of the firmware (FIFO mode,
       eDMA); burst and back-pressure tests.
@@ -1053,12 +1169,16 @@ QEMU.
 - [ ] FlexCAN round trip: the firmware returns each frame with ID + 1; QEMU
       on `vcan0` through `can-host-socketcan`, the board on `can0` through
       a USB-CAN adapter; one python-can test for both.
+- [ ] DSPI round trip: as SPI master the firmware sends each host command
+      to the peer and returns what the peer shifted back; as slave it
+      returns each received word, one frame later. QEMU through the D14
+      SPI chardev, the board through a USB-SPI adapter; one test for both.
 - [ ] Board in the loop: QEMU's LINFlexD_0 on a USB-UART wired to the
       board's LINFlexD_0 pins; each side's transcript checks the other.
 
 Exit: the S1 and S2 suites pass on the interrupt and DMA builds on both
-targets; the LIN and CAN round trips pass on QEMU, and on the board when
-the adapters are attached.
+targets; the LIN, CAN and SPI round trips pass on QEMU, and on the board
+when the adapters are attached.
 
 ### S4: Feature round trips, board against QEMU
 
@@ -1076,6 +1196,21 @@ Exit: 10^6 random EFPU2 operations and every T3 case agree between the
 board and QEMU; the FG/FX and `efsmadd` Open items are closed from the
 results.
 
+### S5: Ethernet, FlexRay, SENT and Zipwire round trips
+
+- [ ] Round-trip firmware commands per bus: Ethernet echoes each frame
+      with source and destination swapped; FlexRay returns each received
+      frame in its own slot with the payload + 1; SENT reports each decoded
+      message with its diagnostics; SIPI reads and writes the peer's memory
+      on host command, and as a target exposes an allow-listed window.
+- [ ] One Python test per bus against the D14 host side: scapy raw frames
+      on `tap0`, and the `busproto.py` peers for the others.
+- [ ] The board side for each bus that Open items finds an adapter for;
+      otherwise the test skips and says why.
+
+Exit: the S5 suites pass on QEMU in both T11 modes; each board-side suite
+passes when its adapter is attached.
+
 ### Q12: Tooling and LLVM integration
 
 - [ ] `plans/tools/e200_qemu_run.sh` (in the LLVM fork): runs an ELF on
@@ -1088,8 +1223,9 @@ results.
 - [ ] Board signature suite (T3) runs on QEMU and on the DEVKIT.
 - [ ] `docs/system/ppc/devkit-mpc5744p.rst` and `docs/system/ppc/e200.rst`
       in the fork: options (`-cpu`, `efpu-fast`, `strict-access`,
-      `test-device`, `line-check`, `rx-overrun`), wiring, the round-trip
-      setup and harness, limits.
+      `test-device`, `line-check`, `rx-overrun`, `spi-idle`), wiring, the
+      round-trip setup and harness, the D14 bus backends and their framing,
+      limits.
 
 Exit: all 20 examples pass T5 with both toolchains; T3 (through S4) and
 T11 match the board.
@@ -1097,9 +1233,8 @@ T11 match the board.
 ### Q13: Later
 
 Other e200 cores and boards the LLVM plan covers (e200z0/z1/z3/z6/z7,
-MPC5748G multicore), e500 on the new SPE engine, ENET_0 from `imx_fec.c`,
-FlexRay, SENT, SIPI/LFAST, LSP once documented, BAM serial boot, spike S1 if
-it was deferred.
+MPC5748G multicore), e500 on the new SPE engine, LSP once documented, BAM
+serial boot, spike S1 if it was deferred.
 
 ## Peripheral coverage
 
@@ -1128,11 +1263,16 @@ it was deferred.
 | C55FMC | 0xFFFE0000 | 32 | F | Q10 | FLASH_ECC |
 | CRC_0, STCU2 | 0xFFF64000, 0xFFF44000 | 67, 70 | F, R | Q10 | - |
 | SSCM, BAM | 0xFFFF8000, 0xFFFFC000 | 56, 55 | R, boot logic | Q2 | boot |
-| ENET_0, FLEXRAY_0, SRX_0/1, SIPI_0, LFAST_0 | Table 5-1 | 53, 50, 51, 47, 48 | unimplemented | Q13 | - |
+| ENET_0 | 0xFC0B0000 | 53 | F | Q14 | - (D14) |
+| FLEXRAY_0 | 0xFFE50000 | 50 | F (frame level) | Q14 | - (D14) |
+| SRX_0/1 | 0xFFE5C000, 0xFBE5C000 | 51 | F | Q14 | - (D14) |
+| SIPI_0, LFAST_0 | 0xFFFD0000, 0xFFFD8000 | 47, 48 | F, S | Q14 | - (D14) |
 
 Base addresses come from the first draft and were spot-checked against
-Table 5-1 for SWT_0, LINFlexD_1, INTC_0, STM_0, PIT_0 and SIUL2. Each
-device's implementation step re-checks its own base.
+Table 5-1 for SWT_0, LINFlexD_1, INTC_0, STM_0, PIT_0 and SIUL2, and for
+every bus module (LINFlexD_0, DSPI_0-3, CAN_0-2, ENET_0, FLEXRAY_0,
+SRX_0/1, SIPI_0, LFAST_0). Each device's implementation step re-checks its
+own base.
 
 ## Testing
 
@@ -1199,7 +1339,8 @@ device's implementation step re-checks its own base.
   loop. Each is reported as guest MIPS and host ns per guest instruction
   for: reference only, fast paths on, each tuned variant, and S1 if built.
   Results go into this plan's Status section with the host CPU model.
-- **T11 Serial round trip.** The S1-S4 suites of `tests/serial-roundtrip/`.
+- **T11 Serial and bus round trips.** The S1-S5 suites of
+  `tests/serial-roundtrip/`.
   Against QEMU they run in CI in both modes: real time on a pty, and
   deterministic on a socket with `-icount` and a recorded session. Against
   the DEVKIT they run whenever a board is attached (`/dev/serial/by-id/`
@@ -1223,10 +1364,12 @@ device's implementation step re-checks its own base.
 | Q9 Analog, motor control | not started |
 | Q10 Safety, flash | not started |
 | Q11 SPE2, e200z760n3 | not started |
+| Q14 Ethernet, FlexRay, SENT, Zipwire | not started |
 | S1 First serial round trip | not started |
 | S2 Line settings and timing | not started |
-| S3 Interrupt, DMA, LIN, CAN round trips | not started |
+| S3 Interrupt, DMA, LIN, CAN, SPI round trips | not started |
 | S4 Feature round trips | not started |
+| S5 Ethernet, FlexRay, SENT, Zipwire round trips | not started |
 | Q12 Tooling, LLVM integration | not started |
 
 ### Q0 baseline (2026-12-03, base fbb87b0d35)
@@ -1270,8 +1413,15 @@ device's implementation step re-checks its own base.
   how the harness resets the board between tests (an `osf` reset command,
   or a firmware reset command through MC_RGM). To be checked on the board
   with `osf`.
-- **Adapters for S3**: which USB-LIN, USB-CAN and USB-UART (3.3 V/5 V TTL
-  for the LINFlexD_0 pins) hardware is at hand.
+- **Adapters for S3**: which USB-LIN, USB-CAN, USB-SPI (master, at the
+  board's I/O voltage) and USB-UART (3.3 V/5 V TTL for the LINFlexD_0
+  pins) hardware is at hand.
+- **Adapters for S5**: whether the DEVKIT brings ENET_0 (PHY and
+  connector), FLEXRAY_0 (transceiver), SENT_RX and the LFAST pins out (board
+  documents); a FlexRay interface with a Linux API; a SENT source (a sensor,
+  a pulse generator, or another board's timer output); a second Zipwire
+  device. Without one, that bus's board-side test skips, and QEMU is checked
+  against the Python peer and the RM only.
 - **AVX-512 test host** (Q5, Q11): the build host has no AVX-512, so the
   AVX-512 BW/VL and VNNI helper variants (D11.4) cannot run there. They
   need an AVX-512 machine or an instruction emulator such as Intel SDE for
@@ -1311,4 +1461,5 @@ device's implementation step re-checks its own base.
 | Serial round trips are flaky against a real-time guest | tests fail on host load, not on bugs | the protocol assumes nothing about timing beyond generous timeouts; CI also runs the deterministic socket + `-icount` mode; recorded sessions replay failures |
 | QEMU and board disagree on UART timing | timing-sensitive firmware passes in QEMU and fails on the board | S2 measures the board and sets the tolerance; transcripts carry timestamps so drift is visible |
 | Peripheral scope grows | the board track drags | fidelity tiers (D7); each example names the modules it needs; unimplemented devices log instead of failing |
+| Buses without a Linux interface use fork-made protocols | SPI, FlexRay, SENT and Zipwire tests check QEMU against our own peer, not silicon | one documented framing with one Python implementation (D14); board-side tests wherever an adapter exists; peers follow the RM's timing (preloaded SPI replies, FlexRay slots, SIPI timeouts), so firmware cannot come to rely on a host reaction the chip would never see |
 | Fork rules | work offered upstream by mistake | header comment in every new file, `README.e200`, fork-only rule in Ground rules |
