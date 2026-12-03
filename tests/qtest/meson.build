@@ -191,7 +191,7 @@ qtests_ppc = \
   (config_all_accel.has_key('CONFIG_TCG') ? ['prom-env-test'] : []) +                              \
   (config_all_accel.has_key('CONFIG_TCG') ? ['boot-serial-test'] : []) +                           \
   (config_all_devices.has_key('CONFIG_DEVKIT_MPC5744P') ?                                          \
-    ['mpc5744p-swt-test', 'mpc5744p-linflexd-test'] : []) +                  \
+    ['mpc5744p-swt-test', 'mpc5744p-linflexd-test', 'mpc5744p-boot-test'] : []) +                  \
   ['boot-order-test']
 
 qtests_ppc64 = \
