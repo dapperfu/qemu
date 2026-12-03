@@ -300,11 +300,15 @@ No such chip exists; the machine says so in its help text.
 
 Only `ppc-softmmu` (32-bit). Build directory `build-e200`:
 `../configure --target-list=ppc-softmmu --enable-debug-tcg` for
-development, plus a release build (`--disable-debug-tcg`, `-O2`) for test
-runs and benchmarks. The VLE and SPE work touches shared translator code,
-so the existing ppc tests (`make check-tcg`, `check-functional-ppc`, the
-ppc qtests) must keep passing on the branch. e500 models keep their current
-SPE path unchanged (D11.2).
+development, plus `build-e200-release` (`--disable-debug-tcg`, QEMU's
+default `-O2 -g`) for test runs and benchmarks. On the build host the
+`python3` in `PATH` is a project venv, so both are configured with
+`--python=/usr/bin/python3`. The VLE and SPE work touches shared translator
+code, so the existing ppc tests (`check-qtest-ppc`,
+`check-functional-ppc`) must keep passing on the branch. `make check-tcg`
+has nothing to run for `ppc-softmmu`: `tests/tcg` has only ppc64 and
+ppc64le linux-user tests. e500 models keep their current SPE path
+unchanged (D11.2).
 
 ### D2. Three e200 CPU models
 
@@ -781,8 +785,8 @@ clocks, interrupts and DMA. Q4 needs Q3; Q12 needs all three tracks.
 - [x] This plan (`plans/qemu-mpc5744p.md`).
 - [x] Create `e200-vle-mpc5744p` from `master`.
 - [x] Add `README.e200` with a pointer to this plan and the fork-only rule.
-- [ ] Set up `build-e200` (debug and release) and confirm the stock ppc
-      tests pass.
+- [x] Set up `build-e200` (debug and release) and confirm the stock ppc
+      tests pass (baseline under Status).
 
 Exit: `qemu-system-ppc -M none` builds and the stock ppc tests pass.
 
@@ -1137,8 +1141,9 @@ device's implementation step re-checks its own base.
   images of each example under the `mpc5744p-mmio` plugin and compares UART
   output and the sequence of device-register accesses, each checked against
   `mpc5744p_access_rules.tsv`.
-- **T7 No regressions.** `make check-tcg`, `make check-functional-ppc` and
-  the ppc qtests pass on the branch after each milestone, including the
+- **T7 No regressions.** `make check-qtest-ppc` and `make
+  check-functional-ppc` (quick and thorough) pass on the branch after each
+  milestone, matching the Q0 baseline under Status, including the
   e500 functional test (`test_mpc8544ds.py`), which runs on the untouched
   legacy SPE path.
 - **T8 EFPU fast path = reference.** A host unit test
@@ -1179,7 +1184,7 @@ device's implementation step re-checks its own base.
 
 | Milestone | State |
 | --- | --- |
-| Q0 Plan and fork branch | plan written (2026-12-03), branch `e200-vle-mpc5744p` created; README and build not done |
+| Q0 Plan and fork branch | done (2026-12-03): plan, branch, `README.e200`, debug and release builds, stock tests pass |
 | Q1 CPU models, Book E | not started |
 | Q2 SoC skeleton, boot | not started |
 | Q3 VLE | not started |
@@ -1196,6 +1201,24 @@ device's implementation step re-checks its own base.
 | S3 Interrupt, DMA, LIN, CAN round trips | not started |
 | S4 Feature round trips | not started |
 | Q12 Tooling, LLVM integration | not started |
+
+### Q0 baseline (2026-12-03, base fbb87b0d35)
+
+- Host: `5700G`, AMD Ryzen 7 5700G (16 threads; SSE2-SSE4.2, SSSE3, AVX,
+  AVX2, FMA; no AVX-512), Linux Mint 22.2, GCC 13.3.0.
+- Builds: `build-e200` (TCG debug on) and `build-e200-release` (TCG debug
+  off), `ppc-softmmu` only, native x86_64 TCG backend, with pixman 0.42.2,
+  fdt, capstone 4.0.2 and slirp 4.7.0. Each takes about 2 min 45 s with
+  `-j16`; no compiler warnings. Each build directory has a local
+  `.gitignore` of `*`, as meson writes for directories it creates.
+- `make check-qtest-ppc` (release): 16 OK, 0 failed, 2 skipped. The skips
+  are `cdrom-test` and `qos-test`, which register no test cases for this
+  build (TAP plan `1..0`).
+- `make check-functional-ppc` (release, quick and thorough, assets
+  downloaded): 19 OK, 0 failed, no skipped subtests, 5 min 26 s. Machines
+  booted: 40p, openbsd, 74xx, amiga, bamboo, mac, mpc8544ds, ppe42,
+  replay, sam460ex, tuxrun, virtex_ml507.
+- `make check-tcg`: not applicable to `ppc-softmmu` (D1).
 
 ## Open items
 
@@ -1222,6 +1245,11 @@ device's implementation step re-checks its own base.
   with `osf`.
 - **Adapters for S3**: which USB-LIN, USB-CAN and USB-UART (3.3 V/5 V TTL
   for the LINFlexD_0 pins) hardware is at hand.
+- **AVX-512 test host** (Q5, Q11): the build host has no AVX-512, so the
+  AVX-512 BW/VL and VNNI helper variants (D11.4) cannot run there. They
+  need an AVX-512 machine or an instruction emulator such as Intel SDE for
+  T9, or they stay disabled. SSE2 to AVX2 and FMA variants can be tested
+  locally.
 - **pty line settings** (S2): `line-check` assumes the pty master can read
   the termios set on the slave. If it cannot, `line-check` works only on
   socket and `serial` backends and the plan says so.
