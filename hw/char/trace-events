@@ -142,3 +142,10 @@ stm32f2xx_usart_receive(char *id, uint8_t chr) " %s receiving '%c'"
 # riscv_htif.c
 htif_uart_write_to_host(uint8_t device, uint8_t cmd, uint64_t payload) "device: %u cmd: %02u payload: %016" PRIx64
 htif_uart_unknown_device_command(uint8_t device, uint8_t cmd, uint64_t payload) "device: %u cmd: %02u payload: %016" PRIx64
+
+# mpc5744p_linflexd.c (e200 fork)
+mpc5744p_linflexd_read(const char *name, uint64_t addr, unsigned size, uint64_t val) "%s addr 0x%02" PRIx64 " size %u -> 0x%" PRIx64
+mpc5744p_linflexd_write(const char *name, uint64_t addr, unsigned size, uint64_t val) "%s addr 0x%02" PRIx64 " size %u <- 0x%" PRIx64
+mpc5744p_linflexd_tx(const char *name, uint8_t byte) "%s tx 0x%02x"
+mpc5744p_linflexd_rx(const char *name, uint8_t byte) "%s rx 0x%02x"
+mpc5744p_linflexd_rx_drop(const char *name, uint8_t byte) "%s receiver off, dropped 0x%02x"
