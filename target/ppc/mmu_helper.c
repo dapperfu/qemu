@@ -1368,6 +1368,17 @@ bool ppc_cpu_tlb_fill(CPUState *cs, vaddr eaddr, int size,
 
     if (ppc_xlate(cpu, eaddr, access_type, &raddr,
                   &page_size, &prot, mmu_idx, !probe)) {
+        if (page_size < TARGET_PAGE_BITS &&
+            ((eaddr ^ raddr) & ~TARGET_PAGE_MASK)) {
+            /*
+             * e200 fork: a page smaller than the softmmu page can only be
+             * mapped when it keeps its offset within the 4 KB page.
+             */
+            qemu_log_mask(LOG_UNIMP, "ppc: %d-byte page maps 0x%" VADDR_PRIx
+                          " to 0x%" HWADDR_PRIx " at a different offset in "
+                          "its 4 KB page; the access goes to the wrong "
+                          "address\n", 1 << page_size, eaddr, raddr);
+        }
         tlb_set_page(cs, eaddr & TARGET_PAGE_MASK, raddr & TARGET_PAGE_MASK,
                      prot, mmu_idx, 1UL << page_size);
         return true;

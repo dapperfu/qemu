@@ -222,6 +222,7 @@ int ppcmas_tlb_check(CPUPPCState *env, ppcmas_tlb_t *tlb, hwaddr *raddrp,
                      target_ulong address, uint32_t pid)
 {
     hwaddr mask;
+    uint64_t epn_mask = MAS2_EPN_MASK;
     uint32_t tlb_pid;
 
     if (!FIELD_EX64(env->msr, MSR, CM)) {
@@ -247,8 +248,14 @@ int ppcmas_tlb_check(CPUPPCState *env, ppcmas_tlb_t *tlb, hwaddr *raddrp,
         return -1;
     }
 
-    /* Check effective address */
-    if ((address & mask) != (tlb->mas2 & MAS2_EPN_MASK)) {
+    /*
+     * Check effective address. 1 KB and 2 KB pages (e200 cores, e200 fork)
+     * have EPN bits below bit 12, so compare at the page's own size.
+     */
+    if (booke206_tlb_to_page_size(env, tlb) < TARGET_PAGE_SIZE) {
+        epn_mask = mask;
+    }
+    if ((address & mask) != (tlb->mas2 & epn_mask)) {
         return -1;
     }
 
@@ -389,12 +396,21 @@ found_tlb:
 }
 
 static int mmubooke206_get_physical_address(CPUPPCState *env, hwaddr *raddr,
-                                            int *prot, target_ulong address,
+                                            int *prot, int *lg_page_size,
+                                            target_ulong address,
                                             MMUAccessType access_type,
                                             int mmu_idx)
 {
     ppcmas_tlb_t *tlb;
     int i, j, ret = -1;
+
+    /*
+     * Pages of 4 KB and up are reported to the softmmu as 4 KB, as before.
+     * Smaller ones (1 KB and 2 KB on the e200 cores, e200z4RM Table 10-1;
+     * e200 fork) are reported as they are, so that the softmmu checks every
+     * access and the uncovered part of the 4 KB page misses.
+     */
+    *lg_page_size = TARGET_PAGE_BITS;
 
     for (i = 0; i < BOOKE206_MAX_TLBN; i++) {
         int ways = booke206_tlb_ways(env, i);
@@ -406,6 +422,11 @@ static int mmubooke206_get_physical_address(CPUPPCState *env, hwaddr *raddr,
             ret = mmubooke206_check_tlb(env, tlb, raddr, prot, address,
                                         access_type, mmu_idx);
             if (ret != -1) {
+                hwaddr size = booke206_tlb_to_page_size(env, tlb);
+
+                if (size < TARGET_PAGE_SIZE) {
+                    *lg_page_size = ctz64(size);
+                }
                 goto found_tlb;
             }
         }
@@ -482,9 +503,11 @@ bool ppc_booke_xlate(PowerPCCPU *cpu, vaddr eaddr, MMUAccessType access_type,
     CPUPPCState *env = &cpu->env;
     hwaddr raddr;
     int prot, ret;
+    int lg_page_size = qemu_target_page_bits();
 
     if (env->mmu_model == POWERPC_MMU_BOOKE206) {
-        ret = mmubooke206_get_physical_address(env, &raddr, &prot, eaddr,
+        ret = mmubooke206_get_physical_address(env, &raddr, &prot,
+                                               &lg_page_size, eaddr,
                                                access_type, mmu_idx);
     } else {
         ret = mmubooke_get_physical_address(env, &raddr, &prot, eaddr,
@@ -493,7 +516,7 @@ bool ppc_booke_xlate(PowerPCCPU *cpu, vaddr eaddr, MMUAccessType access_type,
     if (ret == 0) {
         *raddrp = raddr;
         *protp = prot;
-        *psizep = qemu_target_page_bits();
+        *psizep = lg_page_size;
         return true;
     } else if (!guest_visible) {
         return false;
