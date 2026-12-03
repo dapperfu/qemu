@@ -831,6 +831,12 @@ Exit: Book E programs built by clang `-mcpu=e200z4` without VLE run on
 `e200z446n3`: ALU, loads/stores, `isel`, `lmw`/`stmw`, `sc`, program and
 alignment interrupts, DEC interrupt.
 
+Met 2026-12-03: `tests/e200/booke_q1.c` (11 tests, also a 2 KB TLB1 page
+and the ID/configuration registers) passes on `e200z446n3` and
+`e200z760n3` with the debug and release builds; `check-qtest-ppc` (16 OK,
+2 empty suites skipped) and `check-functional-ppc` (19 OK) match the Q0
+baseline.
+
 ### Q2: SoC skeleton and boot
 
 - [ ] `mpc5744p_soc` and `devkit-mpc5744p` (D6): memories, aliases,
@@ -1206,7 +1212,7 @@ device's implementation step re-checks its own base.
 | Milestone | State |
 | --- | --- |
 | Q0 Plan and fork branch | done (2026-12-03): plan, branch, `README.e200`, debug and release builds, stock tests pass |
-| Q1 CPU models, Book E | not started |
+| Q1 CPU models, Book E | done (2026-12-03): three e200 models, `e200-test`, `tests/e200` passes on z446n3 and z760n3 (debug and release builds); stock ppc tests unchanged from the Q0 baseline |
 | Q2 SoC skeleton, boot | not started |
 | Q3 VLE | not started |
 | Q4 e200z4251n3 core | not started |
