@@ -459,7 +459,9 @@ ISI/DSI with the ESR bits of 15.8.5.3/15.8.5.4.
   ROM devices (`romd`) behind the C55FMC model, so reads are fast and
   program/erase goes through the controller. Mirrors are aliases. SRAM and
   DMEM are RAM. Every peripheral slot in Table 5-1 without a model is a
-  named `create_unimplemented_device`.
+  named `create_unimplemented_device`. As built in Q2: plain ROM read as
+  erased (0xFF) until Q10 adds the controller; the code flash mirror at
+  0x08F98000 is an alias.
 - Boot. At reset the machine does what the SSCM does: scan the eight boot
   locations for BOOT_ID 0x5A, check the VLE flag against the core (warn when
   a VLE-only core gets a non-VLE sector), and start at the word at offset 4.
@@ -471,11 +473,30 @@ ISI/DSI with the ESR bits of 15.8.5.3/15.8.5.4.
   windows, VLE as the RCHW says; with `-kernel`, each executable ELF
   segment's `PF_PPC_VLE` (VLEPIM 2.2.2) decides instead. This is an
   emulator convenience and is documented as one.
+- Boot as built in Q2 (`hw/ppc/mpc5744p_soc.c`): the search runs in the
+  SoC's reset exit phase, after every device reset and the ROM loader, and
+  reports BMODE 011, the VLE flag and SSCM_PSA in the SSCM. Without a valid
+  sector, `-kernel` starts the core at the ELF entry (as a debugger starts
+  a RAM image; a warning says so); with no image at all the chip is in
+  static mode: the core halts, SSCM_PSA points at the BAM, and SWT_0 is
+  unlocked and disabled through its registers as the BAM must do, so the
+  run does not reset every 16 ms (an assumption; the BAM code is not
+  available). The TLB1 map is machine property `boot-tlb-map` (on by
+  default): entry 0 flash 0x00000000 32 MB, 1 SRAM 512 KB, 2 DMEM 64 KB,
+  3 PBRIDGE_1 and 4 PBRIDGE_0 (64 MB each, I and G), all IPROT; off gives
+  only the 10.6.7 entry 0. The per-segment `PF_PPC_VLE` choice moves to
+  Q3 with the rest of VLE. `-drive if=pflash` is a raw code flash image
+  whose offset 0 is 0x00F98000 (the SoC claims the drive). The Book E
+  time base of the MMU cores runs at 16 MHz (IRCOSC) until Q6.
 - Reset values come from the module chapters. SWT_0 runs from reset, as the
   startup expects.
 - `test-device=on` (off by default) adds an emulator-only exit/console
   device in a reserved slot of Table 5-1. A write of an exit code ends QEMU
-  with that status. It exists for test runners (Q12).
+  with that status. It exists for test runners (Q12). As built:
+  `e200-testdev` (`hw/misc/e200_testdev.c`, shared with `e200-test`) at
+  0xFFF70000, inside the PBRIDGE_0 window; +0 exit status, +4 reads
+  0x45323030. There is no console register: test output goes through
+  LINFlexD_1 as on the board.
 
 ### D7. Peripheral fidelity
 
@@ -919,18 +940,42 @@ baseline.
 
 ### Q2: SoC skeleton and boot
 
-- [ ] `mpc5744p_soc` and `devkit-mpc5744p` (D6): memories, aliases,
-      unimplemented-device slots for all of Table 5-1.
-- [ ] SSCM boot search (56.4.5) and image loading (ELF, raw flash; S19 and
-      HEX through `objcopy -O binary` in the runner).
-- [ ] LINFlexD in UART buffer mode, polled, transmit and receive (enough
+- [x] `mpc5744p_soc` and `devkit-mpc5744p` (D6): memories, aliases,
+      unimplemented-device slots for all of Table 5-1. Built as
+      `hw/ppc/mpc5744p_soc.c` and `hw/ppc/devkit_mpc5744p.c`; the
+      as-built boot, TLB and test-device details are in D6.
+- [x] SSCM boot search (56.4.5) and image loading (ELF, raw flash; S19 and
+      HEX through `objcopy -O binary` in the runner). SSCM registers in
+      `hw/misc/mpc5744p_sscm.c` (MEMCONFIG from Addendum 2.4.11).
+- [x] LINFlexD in UART buffer mode, polled, transmit and receive (enough
       for `TransmitData` and the S1 echo firmware), on any chardev backend.
-- [ ] The test device.
-- [ ] SWT_0 functional (unlock keys, disable, timeout reset), since every
-      startup touches it first.
+      `hw/char/mpc5744p_linflexd.c`: all registers, the Init-mode write
+      rules, TDFL/RDFL frames, BOF/RBLM, loop back, the BDRL/BDRM transfer
+      errors and the three interrupt lines. Transfers are instantaneous;
+      until S2 the receiver holds bytes in the chardev while DRF is set
+      instead of overrunning. LIN mode, FIFO mode and DMA are Q8.
+- [x] The test device (`hw/misc/e200_testdev.c`, D6).
+- [x] SWT_0 functional (unlock keys, disable, timeout reset), since every
+      startup touches it first. `hw/watchdog/mpc5744p_swt.c`: fixed and
+      keyed service, window mode, interrupt then reset, invalid accesses;
+      the reset request is QEMU's `-action watchdog` (reset by default)
+      until the FCCU takes NCF[14] in Q10.
 
 Exit: an LLVM-built Book E image boots from its RCHW on `-cpu e200z446n3`
 and prints over `serial0`.
+
+Met 2026-12-03: `tests/e200/devkit_boot.c` (written in the parallel
+session "CAN bus to virtual CAN on Linux", commit e34fad6586; `make -C
+tests/e200 check-devkit`) boots from its RCHW at 0x00FA0000 on
+`e200z446n3` and `e200z760n3`, disables SWT_0, sets up LINFlexD_1 and
+prints its nine checks and "devkit-mpc5744p boot: PASS" over `serial0`,
+with the debug and release builds; the same image boots from `-drive
+if=pflash` and `-device loader`. New qtests (T4): `mpc5744p-swt-test`
+(10 cases), `mpc5744p-linflexd-test` (9), `mpc5744p-boot-test` (4).
+`tests/e200` Q1 tests still pass on `e200-test`. Regressions:
+`check-qtest-ppc` 19 OK (the 16 of the Q0 baseline plus the three new
+ones; the same 2 empty suites skipped), `check-functional-ppc` 19 OK, as
+in the Q0 baseline.
 
 ### Q3: VLE
 
@@ -940,7 +985,10 @@ and prints over `serial0`.
 - [ ] Fetch loop, shared opcode 4/31 paths with the allow-list,
       branch/return masking, ESR[VLEMI], ISI cases (D3).
 - [ ] VLE mode per page on the MMU cores (`extra.ppc.vle`, `tb_flush` on
-      VLE changes) and fixed VLE on `e200z4251n3`.
+      VLE changes) and fixed VLE on `e200z4251n3`. Also from Q2: the
+      `devkit-mpc5744p` boot TLB takes the VLE bit from each `-kernel`
+      segment's `PF_PPC_VLE` (D6), and `e200-test` accepts
+      `e200z4251n3`.
 - [ ] The VLE disassembler.
 - [ ] Remaining core items: `wait`, `dnh`, L1CSR0/1 and BUCSR self-clearing
       bits, HID0, DMEM.
@@ -1354,7 +1402,7 @@ own base.
 | --- | --- |
 | Q0 Plan and fork branch | done (2026-12-03): plan, branch, `README.e200`, debug and release builds, stock tests pass |
 | Q1 CPU models, Book E | done (2026-12-03): three e200 models, `e200-test`, `tests/e200` passes on z446n3 and z760n3 (debug and release builds); stock ppc tests unchanged from the Q0 baseline |
-| Q2 SoC skeleton, boot | not started |
+| Q2 SoC skeleton, boot | done (2026-12-03): `mpc5744p-soc`, `devkit-mpc5744p`, SSCM boot search, LINFlexD UART, SWT_0, test device; Book E boot image passes on z446n3 and z760n3; three new qtests |
 | Q3 VLE | not started |
 | Q4 e200z4251n3 core | not started |
 | Q5 EFPU2 and SPE 1.1 engine | not started |
