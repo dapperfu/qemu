@@ -800,11 +800,16 @@ Exit: `qemu-system-ppc -M none` builds and the stock ppc tests pass.
 
 ### Q1: e200 CPU models running Book E code
 
-- [ ] Re-add the e200 family (D2) with `e200z446n3`: SPRs from e200z4RM
+- [x] Re-add the e200 family (D2) with `e200z446n3`: SPRs from e200z4RM
       ch. 2, MSR mask, `POWERPC_MMU_BOOKE206` with a 16-entry TLB1 and reset
       TLB entry 0 (10.6.7), IVOR exception model (D4), Book E timers via
       `ppc_booke_timers_init`, SPE 1.1 and EFPU2 flags (still running the
-      e500 SPE code until Q5).
+      e500 SPE code until Q5). The reset TLB entry is the board's job:
+      `e200-test` writes its own two entries, `devkit-mpc5744p` (Q2) writes
+      the 10.6.7 entry. Found and fixed on the way: TLB1CFG[P2PSA] page
+      sizes, 1 KB/2 KB page translation (EPN compare and softmmu page size),
+      the e200 alignment rules (`lmw`/`stmw`, `dcbz`, DEAR and ESR[ST]).
+      Bare-metal tests: `tests/e200/` (`make -C tests/e200 check`).
 - [x] `e200z4251n3` class with its SPRs (Table 7-2), fixed-offset vectors
       (15.8.5), no timebase. Not usable before Q3, since it has no Book E.
       Q4 must give it a timebase-free `mftb`/TBL path: the generic TBL/TBU
