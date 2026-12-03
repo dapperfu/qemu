@@ -77,8 +77,15 @@ void HELPER(LMW)(CPUPPCState *env, target_ulong addr, uint32_t reg)
 {
     uintptr_t raddr = GETPC();
     int mmu_idx = ppc_env_mmu_index(env, false);
-    void *host = probe_contiguous(env, addr, (32 - reg) * 4,
-                                  MMU_DATA_LOAD, mmu_idx, raddr);
+    void *host;
+
+    if ((env->flags & POWERPC_FLAG_E200) && (addr & 3)) {
+        /* e200: lmw needs a word-aligned operand (e200z4RM 5.7.6) */
+        ppc_cpu_do_unaligned_access(env_cpu(env), addr, MMU_DATA_LOAD,
+                                    mmu_idx, raddr);
+    }
+    host = probe_contiguous(env, addr, (32 - reg) * 4,
+                            MMU_DATA_LOAD, mmu_idx, raddr);
 
     if (likely(host)) {
         /* Fast path -- the entire operation is in RAM at host.  */
@@ -102,8 +109,15 @@ void HELPER(STMW)(CPUPPCState *env, target_ulong addr, uint32_t reg)
 {
     uintptr_t raddr = GETPC();
     int mmu_idx = ppc_env_mmu_index(env, false);
-    void *host = probe_contiguous(env, addr, (32 - reg) * 4,
-                                  MMU_DATA_STORE, mmu_idx, raddr);
+    void *host;
+
+    if ((env->flags & POWERPC_FLAG_E200) && (addr & 3)) {
+        /* e200: stmw needs a word-aligned operand (e200z4RM 5.7.6) */
+        ppc_cpu_do_unaligned_access(env_cpu(env), addr, MMU_DATA_STORE,
+                                    mmu_idx, raddr);
+    }
+    host = probe_contiguous(env, addr, (32 - reg) * 4,
+                            MMU_DATA_STORE, mmu_idx, raddr);
 
     if (likely(host)) {
         /* Fast path -- the entire operation is in RAM at host.  */
@@ -321,6 +335,11 @@ static void dcbz_common(CPUPPCState *env, target_ulong addr,
 
 void HELPER(dcbz)(CPUPPCState *env, target_ulong addr, int mmu_idx)
 {
+    if (env->flags & POWERPC_FLAG_E200) {
+        /* e200: every dcbz raises an alignment interrupt (e200z4RM 5.7.6) */
+        ppc_cpu_do_unaligned_access(env_cpu(env), addr, MMU_DATA_STORE,
+                                    mmu_idx, GETPC());
+    }
     dcbz_common(env, addr, mmu_idx, env->dcache_line_size, GETPC());
 }
 
