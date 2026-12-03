@@ -155,6 +155,14 @@ config E200_TEST
     select SERIAL_MM
     select E200_TESTDEV
 
+config MPC5744P_SOC
+    bool
+    select MPC5744P_LINFLEXD
+    select MPC5744P_SWT
+    select MPC5744P_SSCM
+    select E200_TESTDEV
+    select UNIMP
+
 config E500
     bool
     imply AT24C
