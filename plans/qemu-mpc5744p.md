@@ -1,0 +1,1051 @@
+# QEMU emulator for the DEVKIT-MPC5744P (e200z4, VLE, Book E, SPE/SPE2): implementation plan
+
+Checkout: `/tun/projects/qemu`, `origin` = `github.com/dapperfu/qemu`, base
+`master` @ fbb87b0d35 (QEMU 11.1.92). Work branch: `e200-vle-mpc5744p`.
+
+This file is the plan of record for the emulator. It supersedes the first
+draft in `llvm-project/plans/qemu-mpc5744p.md` (abcd60925e2b), which it
+re-checks against this tree and extends with a third CPU model and the
+SPE/SPE2/EFPU2 design with host SIMD acceleration (D11). Companion plans in
+the sibling LLVM fork: `plans/ppc-vle-e200.md` (VLE/e200 toolchain, the
+emulator's main user and test oracle) and `plans/spe2pim.md` (SPE2
+intrinsics and the SPE2 encoding decision).
+
+## Contents
+
+- Goal
+- Ground rules
+- Reference map
+- The hardware
+- Where QEMU stands
+- Architecture decisions D1-D12
+- Milestones Q0-Q13
+- Peripheral coverage
+- Testing T1-T10
+- Status
+- Open items
+- Risks
+
+## Goal
+
+1. A QEMU machine `devkit-mpc5744p` boots the unmodified flash image of an
+   NXP DEVKIT-MPC5744P program (RCHW boot header, startup, interrupts,
+   peripherals) and runs the 20 examples in
+   `/tun/projects/DEVKIT-Makefile/Examples/MPC5744P` the way the board
+   does (UART text, LEDs, timers, CAN frames, ...). The images are EABI VLE
+   ELF files (`powerpc-eabivle`) built by NXP GCC or by the LLVM e200
+   toolchain.
+2. The PowerPC VLE instruction set in QEMU's TCG translator, 16- and 32-bit
+   instructions mixed freely, plus the e200z4 additions (`e_lmv*`/`e_stmv*`,
+   `dnh`, `wait`, byte and halfword reservations).
+3. Plain Book E (fixed-length 32-bit) code, and Book E and VLE mixed per
+   page, through CPU models whose manuals document both: `e200z446n3`
+   (`e200Z4.pdf`) and `e200z760n3` (`e200z760RM.pdf`).
+4. SPE 1.1, SPE2 and EFPU2 complete and bit-exact to the manuals, executed
+   through host hardware where it helps: TCG host vector code, SSE2 to
+   AVX-512 helpers on x86-64 hosts, Advanced SIMD on aarch64 hosts, and a
+   host-FPU fast path for embedded floating point. Every fast path is proven
+   equal to a plain reference implementation by tests (D11, T8, T9).
+5. A runner that lets LLVM tests (compiler-rt builtins, the test-suite, the
+   DEVKIT board check) execute e200 code without the board.
+
+## Ground rules
+
+- **Fork only, never upstream.** QEMU's `docs/devel/code-provenance.rst`
+  declines any contribution that includes or derives from AI-generated
+  content, and `AGENTS.md` allows agents only research, static analysis,
+  debugging and "local experiments not intended to be upstreamed". All of
+  this work stays on the `e200-vle-mpc5744p` branch of the fork. It is never
+  posted to qemu-devel or offered as an upstream patch, and every new file
+  says so in its header comment.
+- **Clean room.** Every instruction encoding, register layout, reset value
+  and behaviour cites a document in `reference/` by manual plus section,
+  table or figure (for example `MPC5744PRM 15.8.5.5`, `VLEPEM Table B-3`,
+  `SPE2PIM p. 3-418`). Not read and not used: the `ppc-e200-vle` LLVM
+  branch, any out-of-tree QEMU VLE or SPE patch, and GNU binutils, GDB and
+  GCC sources (`ppc-opc.c` and the like).
+- **The one exception is SPE2 encodings.** No public manual has them. They
+  come from `llvm-project/plans/spe2-encodings.tsv` (995 rows), the
+  committed output of black-box probes of the NXP assembler (user decision
+  of 2026-12-03 in `plans/spe2pim.md`). Mnemonics, operands and semantics
+  still cite SPE2PIM pages.
+- QEMU's own code may be read and reused, including the e200 family that
+  upstream removed in 984432c505 ("target/ppc: Remove the unusable e200
+  CPUs", Oct 2025).
+- Oracles, used as tools and never copied: the LLVM fork's `llvm-mc`,
+  `llvm-objdump` and `clang`, the NXP GNU binaries under
+  `S32DS/build_tools/powerpc-eabivle-4_9/bin` (comparison images only), and
+  the real DEVKIT-MPC5744P board (`make flash`).
+- **Speed never changes results.** A fast path (D11) is enabled only when
+  its equivalence test against the reference implementation passes. A fast
+  path that has no such test stays behind a disabled-by-default property.
+- New files carry the SPDX line of their directory (`target/ppc`:
+  LGPL-2.1-or-later; `hw/`: GPL-2.0-or-later) and follow
+  `docs/devel/style.rst`.
+- An unimplemented register or bit logs `LOG_UNIMP` when the guest touches
+  it. A guest access that the manual forbids logs `LOG_GUEST_ERROR` and gets
+  the hardware's response (D7).
+- Commits follow this checkout's `CLAUDE.md` (one file per commit unless an
+  exception applies; the plan's TODO checkoffs go in with the change that
+  completes them).
+
+## Reference map
+
+Text extracts: `pdftotext -layout reference/X.pdf` into a scratch
+directory. `reference/` is untracked in both checkouts.
+
+| What | Where |
+| --- | --- |
+| MPC5744P memory map | MPC5744PRM Table 5-1 (overview), Table 5-4 (flash blocks, boot locations) |
+| Core e200z4251n3 overview | MPC5744PRM 2.10.1 (addendum), 14.2-14.4 (VLE only, EFPU2, LSP, MPU, DMEM, caches) |
+| Core options per MPC57xx device | AN4802 Tables 2, 3, 5, 6 |
+| Core SPRs | MPC5744PRM Table 7-2 (7.2.2) |
+| Core interrupts, IVPR, offsets 0x00-0xB0 | MPC5744PRM 15.8.4, 15.8.5.1-15.8.5.13 |
+| INTC software/hardware vector mode | MPC5744PRM 7.4.6.3, chapter 21 |
+| Core MPU, `mpure`/`mpuwe`/`mpusync`, MAS0-3 | MPC5744PRM 15.9.1-15.9.10 |
+| DMEM, end-to-end ECC | MPC5744PRM 2.11.1 (DMEMCTL0), 15.10, 15.11 |
+| Boot: RCHW, boot sector search | MPC5744PRM 56.4.5 (SSCM), Table 5-4 |
+| Clocking, modes, reset | MPC5744PRM ch. 13, 25 (PLLDIG), 27 (MC_CGM), 28 (XOSC), 29 (IRCOSC), 54 (MC_RGM), 59 (MC_ME) |
+| Peripherals | MPC5744PRM ch. 16-72 (see Peripheral coverage) |
+| Register access-size rules | `llvm-project/plans/tools/mpc5744p_access_rules.tsv` (MPC5744PRM 16.2.x, 17.2, 18.5, 19.3.1, 20.2, 24.2, 30.2, 31.4, 42.3, 43.3) |
+| e200z446n3 (Book E + VLE, MMU, SPE 1.1, EFPU2) | `e200Z4.pdf` (e200z4RM Rev. 0): 1.2-1.3 features, 2.4.6 ESR[VLEMI]/ESR[MIF], ch. 6 EFPU2 (Table 6-1 SPEFSCR, 6.2.5 exceptions, Tables 6-16/6-17 opcodes), ch. 7 SPE, ch. 10 MMU (10.6.7 TLB entry 0 at reset) |
+| e200z760n3 (Book E + VLE, MMU, SPE2, EFPU2) | `e200z760RM.pdf` ch. 5 (EFPU), ch. 6 (SPE 2), ch. 7 interrupts; AN4175 Table 1 and section 4 (64 MMU entries, SPE2 on MPC5674F) |
+| VLE instruction set | VLEPEM (ch. 3, App. A formats, Table B-3 by opcode), VLEPIM 2.2 (ELF flags, `PF_PPC_VLE`), PowerISA 2.07B Book VLE |
+| Book E MMU 2.06, MAS registers | EREFRM.pdf, PowerISA_V2.07B.pdf Book III-E |
+| SPE 1.1 and embedded FP | SPEPEM.pdf (instruction pages with RTL), e200z4RM ch. 6-7 |
+| SPE2 and EFP2 | SPE2PIM (`228988733-...pdf`): 3.1 SPEFSCR and ACC, 3.2 addressing (modify forms), 3.7 one page of RTL per intrinsic, 4.1 element numbering; index `llvm-project/plans/spe2pim-index.tsv`; errata in `plans/spe2pim.md` |
+| SPE2 encodings | `llvm-project/plans/spe2-encodings.tsv` (black-box probe, see Ground rules) |
+| EABI | PPCEABI.pdf, Power-Arch-32-bit-ABI-supp-1.0-Embedded.pdf, E500ABIUG.pdf |
+
+## The hardware
+
+### Core models
+
+| | `e200z4251n3` (DEVKIT core) | `e200z446n3` | `e200z760n3` |
+| --- | --- | --- | --- |
+| Source | MPC5744PRM 2.10.1, ch. 14-15, Table 7-2; AN4802 | e200z4RM Rev. 0 | e200z760RM; AN4175 |
+| Book E 32-bit encodings | no ("not directly supported", 2.10.1) | yes | yes |
+| VLE | yes, always | yes, per page (MAS2[VLE]) | yes, per page |
+| GPRs | 32-bit (AN4802 Table 3: 32x32) | 64-bit (e200z4RM ch. 2 introduction) | 64-bit |
+| SPE | none: SPE vector and double instructions are illegal whatever MSR[SPV] says (MPC5744PRM 15.8.2) | SPE 1.1 | SPE2 |
+| EFPU2 | scalar only (AN4802 Table 3) | scalar and vector | scalar and vector |
+| LSP | yes (AN4802 Table 3), undocumented here (D10) | no | no |
+| Memory | 24-region MPU, no translation | 16-entry TLB1 MMU | 64-entry TLB MMU (AN4175 Table 1) |
+| Vectors | IVPR + fixed offsets, INTC hardware vectoring | IVPR + IVOR0-15, 32-35 | IVPR + IVORs |
+| Timers | none in the core | TB, DEC, FIT, watchdog | TB, DEC, FIT, watchdog |
+| Local memory, caches | 64 KB DMEM; I-cache 8 KB, D-cache 4 KB (AN4802 Table 5) | 4 KB I-cache | per e200z760RM |
+| Lockstep | delayed, checker e200z424 (not modelled) | - | - |
+
+Only `e200z4251n3` exists on the DEVKIT. The other two run the same SoC
+with a core that executes Book E code and SPE (z446n3) or SPE2 (z760n3).
+No such chip exists; the machine says so in its help text.
+
+### MPC5744P facts the model needs
+
+- **Interrupts.** No IVORs: each interrupt has a fixed offset after
+  IVPR[0:23] (critical 0x00, machine check 0x10, DSI 0x20, ISI 0x30,
+  external 0x40, alignment 0x50, program 0x60, performance monitor 0x70,
+  system call 0x80, debug 0x90, EFP data 0xA0, EFP round 0xB0;
+  MPC5744PRM 15.8.5.x). In INTC hardware vector mode the external-input
+  vector is `IVPR[0:15] || (IVPR[16:29] | p_voffset[0:13]) || 0b00`
+  (15.8.5.5) and the vector table must be 64 KB aligned (7.4.6.3.1). The
+  DEVKIT examples use software vector mode: the handler reads `INTC_IACKR`
+  (0xFC040020) and writes `INTC_EOIR` (0xFC040030) (`intc_sw_handlers.S`).
+- **No timebase.** Table 7-2 lists no TBL/TBU/DEC/DECAR/TCR/TSR and 15.8.5
+  has no decrementer, FIT or watchdog interrupt. Time comes from STM, PIT
+  and SWT.
+- **Memory map** (Table 5-1, 5-4). UTEST 0x00400000 (16 KB), data flash
+  0x00800000 (96 KB), code flash 0x00F98000-0x011FFFFF (2 x 16 KB,
+  6 x 64 KB, 8 x 256 KB), mirrors at 0x08A00000/0x09000000, SRAM 0x40000000
+  (384 KB), DMEM 0x50800000 (64 KB), PBRIDGE_1 peripherals
+  0xF8000000-0xFBFFFFFF, PBRIDGE_0 peripherals 0xFC000000-0xFFFFBFFF, SSCM
+  0xFFFF8000, BAM 0xFFFFC000.
+- **Boot** (56.4.5). The SSCM searches eight boot locations, lowest first:
+  0x00F98000, 0x00F9C000, 0x00FA0000, 0x00FB0000, 0x01000000, 0x01040000,
+  0x01080000, 0x010C0000 (Table 5-4). A sector boots if its first halfword
+  (RCHW) has BOOT_ID (bits 8-15) = 0x5A; bit 7 is the VLE flag, which a
+  VLE-only device needs set. Execution starts at the address stored at
+  offset 4. No valid sector means static mode (serial boot through the BAM).
+  The DEVKIT linker script puts RCHW 0x015A0000 at 0x00FA0000 and the reset
+  vector `_start` at 0x00FA0004 (`57xx_flash.ld`, `flashrchw.c`).
+- **What the DEVKIT startup does** (`MPC5744P/Startup_Code/startup.S`):
+  unlocks and disables SWT_0 (keys 0xC520/0xD928 at 0xFC050010, then
+  `SWT_CR` = 0xFF00010A), flushes and enables the BTB (`BUCSR` = 0x201),
+  zeroes GPRs and SPRs, initialises the SRAM and DMEM ECC with `e_stmw`
+  loops, copies `.data`/`.sdata`, sets MSR[ME], invalidates and enables both
+  L1 caches by polling `L1CSR0`/`L1CSR1` until the invalidate bit clears,
+  clears `.bss`, sets r1/r2/r13 and calls `main`.
+- **Floating point in the examples.** `MPC5744P.mk` builds with
+  `-mcpu=e200z4 -mvle -mhard-float`, and `TSENS_MPC5744P` and
+  `eTimer_Freq_Measurement_MPC5744P` use `float`, so EFPU2 scalar
+  instructions run on the board image (D11 matters for the DEVKIT, not only
+  for the what-if cores).
+- **Board wiring** (from the examples). USB virtual COM port = LINFlexD_1 on
+  PD9 (TX) / PD12 (RX): "LIN1 RX/TX (PD9/PD12) is hardwired to USB" (TSENS
+  example). LINFlexD_0 on PB2/PB3 goes to the motherboard LIN PHY. RGB LED on
+  PC11 (red), PC12, PC13, active low; SW1 on PF12, SW2 on PF13. XOSC is
+  40 MHz ("40 MHz XOSC selected as input of PLL0", `mode_entry.c`); IRCOSC
+  is 16 MHz. The SPI examples need jumpers from DSPI_1 to DSPI_2.
+
+## Where QEMU stands (checked at fbb87b0d35)
+
+- **No e200 CPU.** Removed by 984432c505; the alias `e200` -> `e200z6` is
+  still in `cpu-models.c` and points nowhere. `init_excp_e200` survives as
+  `init_excp_e500`.
+- **No VLE anywhere.** Leftovers: `ESR_VLEMI`/`ESR_MIF` (`cpu.h`),
+  `MAS2_VLE` (`cpu.h`, `mmu_helper.c`), and the note "XXX: beware: this is
+  false if VLE is supported" on `env->nip = nip & ~3` in
+  `tcg-excp_helper.c`.
+- **Translator.** `ppc_tr_translate_insn` (`translate.c`) always fetches 32
+  bits with `translator_ldl_end`, then tries `decode_insn32` (decodetree,
+  `insn32.decode`), `decode_legacy`, and for ISA 3.1 prefixes
+  `decode_insn64`. TB flags are `env->hflags`; bits 7, 11, 12, 21, 22 and 24
+  are free (`HFLAGS_*` enum, `cpu.h`). `translator_lduw_end` exists for
+  16-bit fetches.
+- **SPE today** (`translate/spe-impl.c.inc`, `spe-ops.c.inc`, written for
+  e500):
+  - Legacy `GEN_SPE` opcode tables, not decodetree.
+  - A 64-bit SPE register is two separate 32-bit arrays,
+    `env->gpr[32]` (low) and `env->gprh[32]` (high), with TCG globals
+    `cpu_gpr`/`cpu_gprh`. Code outside the translator reads `env->gpr[]`
+    directly in 314 places (target/ppc, hw/ppc, linux-user/ppc).
+  - Implemented: 2 x 32-bit logic, add/sub, shifts, rotates, compares,
+    merges, splats, `evsel`, `brinc`, loads and stores,
+    `evmwumi*`/`evmwsmi*`.
+  - Not implemented: the fractional, saturating and accumulating
+    multiplies. They are `speundef` placeholders that raise an illegal
+    instruction, for example `GEN_SPE(speundef, evmhessf, 0x01, 0x10, ...)`.
+- **Embedded FP today** (`fpu_helper.c`, `efsadd` and friends): plain IEEE
+  softfloat on `env->vec_status`. Missing: the mode-0 default results
+  (Inf/NaN to pmax/nmax, denormals as zero, overflow to pmax/nmax, underflow
+  to zero; e200z4RM `efsadd` page), every SPEFSCR status bit (`spe_fscr` is
+  written only by `mtspr`, gdbstub and migration), the EFP data and round
+  exceptions (`POWERPC_EXCP_EFPDI`/`EFPRI` are never raised by TCG), and all
+  EFPU2 additions (`efsmax`, `efsmin`, `efssqrt`, `efsmadd` family,
+  half-precision converts, `evfsaddsub`, `evfssum`, `evfsmule`, ...).
+- **Host vector support.**
+  - TCG gvec (`include/tcg/tcg-op-gvec-common.h`) has saturating
+    add/sub, min/max, shifts, rotates and bitsel for 8-, 16-, 32- and
+    64-bit lanes.
+  - The x86-64 backend emits V64/V128 code only on AVX hosts
+    (`TCG_TARGET_HAS_v64 have_avx1`, `tcg/x86_64/tcg-target-has.h`).
+    Without AVX, gvec expands to i64 code or helpers. The aarch64 backend
+    always has V64/V128.
+  - SWAR i64 helpers exist for 8- and 16-bit lanes
+    (`tcg_gen_vec_add16_i64`, `tcg_gen_vec_sar16i_i64`, ...).
+- **Host feature detection.** `cpuinfo`
+  (`host/include/x86_64/host/cpuinfo.h`, `util/cpuinfo-i386.c`) reports
+  SSE2, AVX1/2, AVX-512F/VL/BW/DQ/VBMI2, AES, PCLMUL and GFNI. It has no
+  SSSE3, SSE4.1, FMA or AVX-512 VNNI bit. Precedents for host-specific code
+  paths: `host/include/x86_64/host/crypto/aes-round.h` and
+  `host/include/*/host/bufferiszero.c.inc`.
+- **softfloat hardfloat** (`fpu/softfloat.c`, `can_use_fpu`) uses the host
+  FPU only for IEEE round-to-nearest with inexact already raised. It cannot
+  serve EFPU mode 0 as it is.
+- **Reusable:** Book E exception delivery (`powerpc_excp_booke`), the Book E
+  2.06 MMU (`mmu-booke.c`, `POWERPC_MMU_BOOKE206`), Book E timers
+  (`ppc_booke_timers_init`, `hw/ppc/ppc_booke.c`), FlexCAN
+  (`hw/net/can/flexcan.c`, `tests/qtest/flexcan-test.c`) with the `can-bus`
+  backend, i.MX ENET (`hw/net/imx_fec.c`), the Clock framework, `ptimer`,
+  `create_unimplemented_device`, `ppc_cpu_do_transaction_failed`, the
+  gdbstub SPE register set (`gdbstub/gdb-xml/power-spe.xml`,
+  `gdb_get_spe_reg`).
+- **Precedents:** RISC-V's two decoders (`insn16.decode` with
+  `--insnwidth=16`, `insn32.decode`); RX and LoongArch disassemblers
+  generated from the translator's decodetree files (`target/rx/disas.c`);
+  ARM's page attributes in `CPUTLBEntryFull.extra.arm`
+  (`include/hw/core/cpu.h`); ARM PMSA sub-page MPU regions via
+  `lg_page_size < TARGET_PAGE_BITS` (`target/arm/ptw.c`); MCU machines with
+  qtests (`hw/arm/stm32l4x5_soc.c`); the PPE42 test machine
+  (`hw/ppc/ppe42_machine.c`, `tests/functional/ppc/test_ppe42.py`); VMX
+  element-order macros `VsrB`/`VsrH` (`target/ppc/cpu.h`).
+- **Disassembly** of ppc goes through Capstone, which has no VLE and no
+  SPE2.
+
+## Architecture decisions
+
+### D1. One softmmu target, fork branch
+
+Only `ppc-softmmu` (32-bit). Build directory `build-e200`:
+`../configure --target-list=ppc-softmmu --enable-debug-tcg` for
+development, plus a release build (`--disable-debug-tcg`, `-O2`) for test
+runs and benchmarks. The VLE and SPE work touches shared translator code,
+so the existing ppc tests (`make check-tcg`, `check-functional-ppc`, the
+ppc qtests) must keep passing on the branch. e500 models keep their current
+SPE path unchanged (D11.2).
+
+### D2. Three e200 CPU models
+
+The table in "Core models" is the specification. All three live in a new
+e200 family in `cpu_init.c` that starts from the removed `init_proc_e200`
+(SPR registration, HID0/HID1, L1CSR0/1, BUCSR, cache line size 32) and adds
+each core's SPR list from its manual. Feature flags select the units:
+
+| Flag | z4251n3 | z446n3 | z760n3 |
+| --- | --- | --- | --- |
+| `PPC2_VLE` (new) | yes | yes | yes |
+| `PPC2_BOOKE_FIXED` (new: fixed-length encodings allowed) | no | yes | yes |
+| `PPC_SPE` | no | yes | yes |
+| `PPC2_SPE2` (new) | no | no | yes |
+| `PPC2_EFPU2` (new) | yes | yes | yes |
+| `PPC2_EFPU2_VEC` (new: `evfs*`) | no | yes | yes |
+| `PPC2_LSP` (new) | yes | no | no |
+| MMU model | `POWERPC_MMU_E200_MPU` (new) | `POWERPC_MMU_BOOKE206`, 16-entry TLB1 | `POWERPC_MMU_BOOKE206`, 64 entries |
+| Exception model | `POWERPC_EXCP_E200` fixed offsets | `POWERPC_EXCP_E200` IVORs | `POWERPC_EXCP_E200` IVORs |
+
+`devkit-mpc5744p` defaults to `e200z4251n3` and accepts the other two with
+`-cpu`. `e200-test` (Q1) accepts all three. PVR, SVR and PIR values come
+from the board where possible (Open items).
+
+### D3. VLE in the translator
+
+- **Length.** A VLE instruction is 32 bits when OPCD bits 0:3 are 1, 3, 5
+  or 7, and 16 bits otherwise: in VLEPEM Table B-3 every 16-bit opcode starts
+  with hex 0, 2, 4, 6 or 8-E and every 32-bit one with 1, 3, 5 or 7.
+- **Decoders.** `target/ppc/vle16.decode` (`--insnwidth=16`) and
+  `target/ppc/vle32.decode`, with semantics in `translate/vle-impl.c.inc`.
+  Formats and fields follow VLEPEM Appendix A (Table A-1); immediates follow
+  VLEPEM Table 3-2 (SCI8, OIM5, SD4, LI20, ...). Where a VLE instruction
+  re-encodes a Book E one, its `trans_` function calls the existing gen
+  code, so the two share semantics.
+- **Shared opcodes.** 32-bit instructions with primary opcode 31 or 4 keep
+  their Book E encoding and meaning in VLE (VLEPEM 2.2, 2.6). Opcode 31 goes
+  to the existing `decode_insn32`/`decode_legacy`, gated by an allow-list
+  built from VLEPEM Table 3-1 plus each core's additions (e200z4RM
+  3.11-3.15: `lbarx`/`lharx`/`stbcx.`/`sthcx.`, `dnh`, `e_lmv*`). Opcode 4
+  (SPE, SPE2, EFPU2) goes to the D11 decoders, so SPE code runs the same
+  from VLE and Book E pages. No other Book E primary opcode is reachable in
+  VLE mode.
+- **Fetch loop.** `ppc_tr_translate_insn` reads a halfword with
+  `translator_lduw_end`, reads the second halfword for a 32-bit instruction,
+  and advances `pc_next` by 2 or 4. `ctx->cia` stays the instruction
+  address, so SRR0 and the existing exception helpers keep working.
+- **Branches and returns.** Link = `cia + 2` or `cia + 4`. Branches through
+  LR/CTR and every return from interrupt (`se_rfi`, `se_rfci`, `se_rfdi`,
+  `se_rfmci`, and `rfi` and its siblings on an e200) keep address bit 30,
+  masking with `~1` instead of `~3` (VLEPEM 2.2.2.1). This fixes the "XXX"
+  in `tcg-excp_helper.c`. Entering a non-VLE page at an odd halfword raises
+  ISI with ESR[MIF] (e200z4RM 2.4.6.2).
+- **Exceptions from VLE code** set ESR[VLEMI] for the interrupt types in
+  e200z4RM Table 2-6 (2.4.6.1). A VLE page marked little-endian raises ISI
+  (VLEPEM 2.2.2.1). A 32-bit VLE instruction whose second half misses the
+  ITLB raises an instruction TLB error with ESR[MIF] and SRR0 at the first
+  half (e200z4RM 2.4.6.2).
+- **Which mode a TB is in.**
+  - VLE-only core: a new `HFLAGS_VLE` (free bit 7), set from the CPU class,
+    so it is part of the TB flags.
+  - MMU cores: the fetch page's MAS2[VLE] is stored in `CPUTLBEntryFull`
+    (a new `extra.ppc.vle`, next to `extra.arm`) when the TLB is filled.
+    The translator reads it with `probe_access_full(..., MMU_INST_FETCH,
+    ...)` at the start of each TB and ends the TB at a page boundary when
+    the next page's mode differs. A PowerPC TB is keyed by virtual PC,
+    physical page and flags (no `CF_PCREL`), so the only stale case is the
+    same mapping changing its VLE bit: `tlbwe`, `tlbivax`, `tlbilx` and the
+    MMUCSR0 flash invalidate call `tb_flush` when they can change the VLE
+    bit of an executable mapping. If an RTOS makes that costly, move to a
+    VLE-map generation number in `cs_base`.
+- **Disassembler.** `target/ppc/vle-disas.c`, generated from the same
+  `.decode` files with printing `trans_` functions (RX/LoongArch pattern),
+  covers VLE, SPE, SPE2 and EFPU2. It is used for e200 CPUs, so `-d in_asm`
+  and the monitor's `x/i` show the right mnemonics. Its output must match
+  `llvm-objdump` (T1).
+
+### D4. Exceptions and interrupt inputs
+
+- A new exception model `POWERPC_EXCP_E200` with two vector schemes: IVORs
+  (z446n3, z760n3) and IVPR plus a fixed offset (z4251n3, 15.8.5.x). Both
+  use the Book E save/restore pairs (SRR, CSRR, DSRR, MCSRR) and the MSR
+  effects in each interrupt's table in 15.8.5.
+- EFP unavailable, EFP data and EFP round (IVOR32-34, or 0xA0/0xB0 on
+  z4251n3) are raised by D11 with the SRR0, SRR1, ESR[SPE] and SPEFSCR
+  effects of e200z4RM 6.2.5.1-6.2.5.3, including SRR0 = next instruction
+  for the round exception.
+- CPU inputs: external input from INTC_0, critical input, machine check
+  (FCCU and bus errors), reset. For hardware vector mode the INTC registers
+  a callback on the CPU that returns `p_voffset` and acknowledges the
+  request when the core takes the interrupt; autovectored requests use
+  0x40.
+- Bus errors: `ppc_cpu_do_transaction_failed` gets an e200 case that raises
+  machine check with the MCSR bits of chapter 15. A forbidden access width
+  (D7) or a write to a protected register (REG_PROT, ch. 71) reaches the
+  core this way.
+- `wait` halts the CPU until an interrupt. `dnh`/`e_dnh`/`se_dnh` stop at
+  the gdbstub when a debugger is attached and otherwise follow DBCR0[EDM]
+  (e200z4RM 3.11.1).
+
+### D5. MPU of the e200z4251n3
+
+`POWERPC_MMU_E200_MPU`: 24 entries (6 instruction, 12 data, 6 shared),
+MAS0-MAS3 as in 15.9.9-15.9.10, MPU0CSR0 enable and per-access-type bypass
+(15.9.8), read-only MMUCFG/MPU0CFG (15.9.6, 15.9.7). `mpure`, `mpuwe` and
+`mpusync` are opcode-31 X-forms with bit 6 set and the
+`tlbre`/`tlbwe`/`tlbsync` extended opcodes (15.9.3-15.9.5), so the decode
+of those three checks bit 6. Addresses are not translated. A region that
+does not cover a whole 4 KB page gets a TLB entry smaller than the page, so
+every access to that page is checked (ARM PMSA precedent). Violations raise
+ISI/DSI with the ESR bits of 15.8.5.3/15.8.5.4.
+
+### D6. SoC, board and boot
+
+- `hw/ppc/mpc5744p_soc.c` (`TYPE_MPC5744P_SOC`) owns the CPU, memories and
+  peripherals. `hw/ppc/devkit_mpc5744p.c` is the board: 40 MHz XOSC,
+  `serial0` = LINFlexD_1 (USB virtual COM port), `serial1` = LINFlexD_0, LED
+  and button GPIOs, one `can-bus` for the three FlexCANs, SPI jumper wiring.
+- Memory regions follow Table 5-1/5-4. Code flash, data flash and UTEST are
+  ROM devices (`romd`) behind the C55FMC model, so reads are fast and
+  program/erase goes through the controller. Mirrors are aliases. SRAM and
+  DMEM are RAM. Every peripheral slot in Table 5-1 without a model is a
+  named `create_unimplemented_device`.
+- Boot. At reset the machine does what the SSCM does: scan the eight boot
+  locations for BOOT_ID 0x5A, check the VLE flag against the core (warn when
+  a VLE-only core gets a non-VLE sector), and start at the word at offset 4.
+  No valid sector means static mode, which is reported and halts (BAM serial
+  boot is not emulated). Images load with `-kernel x.elf`, `-device
+  loader,...`, or a raw flash image with `-drive if=pflash`. On the MMU
+  cores, where e200z4RM 10.6.7 gives only a 4 KB TLB entry 0 at reset, the
+  boot also writes TLB1 entries for flash, SRAM, DMEM and the two peripheral
+  windows, VLE as the RCHW says; with `-kernel`, each executable ELF
+  segment's `PF_PPC_VLE` (VLEPIM 2.2.2) decides instead. This is an
+  emulator convenience and is documented as one.
+- Reset values come from the module chapters. SWT_0 runs from reset, as the
+  startup expects.
+- `test-device=on` (off by default) adds an emulator-only exit/console
+  device in a reserved slot of Table 5-1. A write of an exit code ends QEMU
+  with that status. It exists for test runners (Q12).
+
+### D7. Peripheral fidelity
+
+- **R (register file).** A data-driven device: table of registers with
+  offset, width, reset value, writable mask, write-1-to-clear mask and
+  allowed access sizes, generated from the RM register tables. Writes to
+  bits with unmodelled side effects log `LOG_UNIMP`. For configuration-only
+  modules.
+- **S (status-complete).** R plus the handshakes software polls: mode
+  transitions complete at once, PLL and oscillators report locked or stable,
+  cache invalidate bits self-clear.
+- **F (functional).** Real behaviour with timers, interrupts, DMA requests,
+  chardevs, GPIO lines or `can-bus`.
+- Access sizes follow `mpc5744p_access_rules.tsv` (and the per-register
+  rules of 52.3.4.7 for LINFlexD BDRL/BDRM). A forbidden width is a transfer
+  error (D4), as on the chip; `-global mpc5744p-soc.strict-access=off` turns
+  it into a log line.
+- Clocks use the Clock framework: IRCOSC 16 MHz and XOSC 40 MHz feed
+  PLLDIG, MC_CGM selects and divides, and PIT, STM, SWT, LINFlexD and ADC
+  read their input clock, so timer rates follow the program's PLL setup.
+- Test runs use `-icount shift=<n>,sleep=off` so timer-driven output is
+  deterministic.
+
+### D8. Debugging and tracing
+
+- gdbstub: core registers, SPEFSCR, ACC and the upper GPR halves (reuse
+  `power-spe.xml`) on the SPE cores; SPEFSCR on z4251n3. Breakpoints and
+  single-step use QEMU's own mechanism, so they work in VLE code without
+  patching memory.
+- A TCG plugin `mpc5744p-mmio` (in the fork's `contrib/plugins`) logs every
+  load and store to the peripheral windows as `pc, address, size, value,
+  r/w` and checks each against `mpc5744p_access_rules.tsv` (T6).
+- Trace events for every new device (`-trace mpc5744p_*`), and for D11 a
+  `ppc_efpu_slowpath` event that names the instruction and the reason it
+  left the fast path, for tuning (T10).
+
+### D9. Generated tables
+
+Register tables (D7), the MMIO checker and the SPE2 decoder (D11.2) read
+machine-readable files from `llvm-project/plans/` and `plans/tools/`. A
+generator script copies them into the fork under `plans/data/` with their
+provenance line, so one source feeds both the LLVM board check and the
+emulator. Each row cites its RM table or SPE2PIM page.
+
+### D10. LSP
+
+No document in `reference/` gives LSP encodings or semantics. Until one
+does, LSP instructions raise the illegal-instruction program interrupt with
+a `LOG_UNIMP` line naming the opcode. The DEVKIT examples do not use LSP
+(the board check's `opcodes` histogram shows it). If a reference appears,
+LSP joins D11 as a fourth decoder with the same reference-plus-fast-path
+structure.
+
+### D11. SPE, SPE2 and EFPU2 engine with host acceleration
+
+#### D11.1 Semantics first
+
+- `target/ppc/spe-ref.c` and `target/ppc/efpu-ref.c` are plain C reference
+  implementations, one function per instruction or family, each citing its
+  SPEPEM, SPE2PIM or e200z4RM page. They are the definition of correct.
+  Every result, SPEFSCR bit (OV, OVH, SOV, SOVH, FG, FGH, FX, FXH, FINV,
+  FDBZ, FUNF, FOVF, FINXS and the sticky summaries), ACC update and
+  exception decision comes from them.
+- EFPU2 mode 0 rules (e200z4RM 6.3 and the instruction pages): Inf, NaN or
+  denormal inputs set FINV and produce pmax/nmax or a signed zero as the
+  page says; overflow gives pmax/nmax and sets FOVF; underflow gives +0 (RN,
+  RZ, RP) or -0 (RM) and sets FUNF; FG and FX hold the guard and sticky
+  bits of the unrounded result; an enabled data exception leaves rD
+  unchanged; an enabled round exception stores the truncated result and
+  sets SRR0 to the next instruction (6.2.5.2, 6.2.5.3). The reference uses
+  softfloat only for operations it can express exactly (round-to-odd
+  intermediates) and implements the mode 0 rules around it.
+- The SPE2PIM RTL is the source for SPE2 semantics. `plans/tools/` gains a
+  script that turns the RTL of each 3.7 page into a Python model, so tests
+  (T9) can check the C reference against the manual's own RTL. Pages the
+  script cannot parse are modelled by hand and listed.
+
+#### D11.2 Decoding
+
+- `target/ppc/spe.decode`: SPE 1.1 and EFPU2 (SPEPEM, e200z4RM Tables 6-16
+  and 6-17).
+- `target/ppc/spe2.decode`: generated by `scripts/ppc/gen-spe2-decode.py`
+  from `spe2-encodings.tsv` (fixed bits, mask, fields), with one family tag
+  per row that selects the `trans_` template.
+- Both decoders are reached from the Book E path and from opcode 4 in VLE
+  (D3), and both are gated by the CPU flags of D2: SPE vector instructions
+  on z4251n3 are illegal (15.8.2), `evfs*` without `PPC2_EFPU2_VEC` raise
+  EFP unavailable or illegal as the manual says, SPE2-only rows need
+  `PPC2_SPE2`.
+- e500 models keep the legacy `GEN_SPE` tables, so the e500 machines
+  (`test_mpc8544ds.py`) see no change. Moving e500 to the new engine is a
+  later, separately tested step (Q13).
+
+#### D11.3 Execution tiers
+
+Each instruction is assigned to the cheapest tier that is still exact.
+
+| Tier | What runs | Used for |
+| --- | --- | --- |
+| A. Inline TCG on 32-bit halves | two i32 ops on `cpu_gpr`/`cpu_gprh` | 2 x 32-bit logic, add/sub, shifts, rotates, compares, merges, splats, `evsel`, loads/stores, `brinc` (the existing e500 code, ported) |
+| B. Inline TCG on a 64-bit value | `tcg_gen_concat_i32_i64` of the halves, SWAR ops (`tcg_gen_vec_add8_i64`, `tcg_gen_vec_add16_i64`, `tcg_gen_vec_shl16i_i64`, ...), split back | SPE2 byte and halfword lane ops that set no SPEFSCR bits (modulo add/sub, shifts by immediate, logic) |
+| C. Out-of-line helper with host SIMD | one helper call per instruction, written on 64-bit host vectors (D11.4) | saturating ops with OV/SOV, fractional and integer multiplies, accumulates into ACC, dot products, SAD, abs-diff, min/max, permutes, packs/unpacks, divides |
+| D. EFPU2 helper | host-FPU fast path with fallback to `efpu-ref.c` (D11.5) | `efs*`, `evfs*` |
+
+One rule holds across tiers: an instruction's SPEFSCR effects and its
+exception decision are computed in the same helper as its result, so no
+tier can produce a result without the matching status bits.
+
+#### D11.4 Host SIMD for integer SPE and SPE2
+
+- **Register file.** Keep `gpr[]` and `gprh[]` as they are: changing them
+  touches 314 direct uses. A tier-C helper takes `env` and a packed
+  descriptor of rD/rA/rB plus immediates, builds each operand as
+  `(uint64_t)gprh[r] << 32 | gpr[r]`, computes, and writes rD, ACC and
+  SPEFSCR back.
+- **Spike S1 (measured, not assumed).** Interleave the halves as an 8-byte
+  aligned `gpr64[32]`, convert the 314 uses with Coccinelle to a
+  `ppc_gpr(env, n)` accessor, and run tier A/B/C ops as gvec on V64 so TCG
+  emits host vector instructions inline (on x86-64 only when the host has
+  AVX). Keep S1 only if T10 shows at least a 25% gain on the SPE kernels;
+  otherwise drop the branch. The rebase cost against upstream is the price
+  to weigh.
+- **Element order.** SPE numbers elements from the most significant end
+  (SPE2PIM 4.1, Figures 4-1 and 4-2). In a host vector built from the
+  64-bit value, element i of n is host lane n-1-i on little-endian hosts.
+  `EVB(i)`, `EVH(i)`, `EVW(i)` macros in `target/ppc/spe-simd.h` hide this,
+  as `VsrB`/`VsrH` do for VMX, and are the identity on big-endian hosts.
+  Lane-uniform operations ignore the order; even/odd, high/low, merge and
+  permute operations must use the macros.
+- **Portable baseline.** Helpers use GCC/Clang vector extensions
+  (`vector_size(8)` and `(16)` types, `__builtin_convertvector`,
+  `__builtin_shufflevector`) and widening to detect saturation. On x86-64
+  these compile to SSE2, which every x86-64 host has; on aarch64, to
+  Advanced SIMD. No intrinsics are needed for correctness.
+- **Tuned variants.** Where a host instruction matches a family exactly, a
+  second helper is built with `__attribute__((target("...")))`. The
+  translator picks the variant when it translates the instruction, from
+  `cpuinfo`, so a TB calls the right helper directly and pays nothing per
+  call. Missing `cpuinfo` bits (SSSE3, SSE4.1, FMA, AVX-512 VNNI) are added
+  to `util/cpuinfo-i386.c` and `host/include/x86_64/host/cpuinfo.h`.
+  Candidate mappings, each adopted only when T9 shows it equal to the
+  reference on every lane value class:
+
+  | SPE/SPE2 family (examples) | x86-64 | aarch64 |
+  | --- | --- | --- |
+  | Saturating byte/halfword add/sub (`evaddbss`, `evaddhus`, ...) with OV/OVH | SSE2 `paddsb`/`paddusw` and `psub*s`, overflow = compare with the wrapping result, then `pmovmskb` or AVX-512BW mask registers | `sqadd`/`uqadd` and a compare |
+  | Min/max (`evmaxbs`, `evminbu`, `evmaxbpsh`, ...) | SSE2 `pmaxsw`/`pminub`; SSE4.1 `pmaxsb`/`pminsd`/`pmaxud` | `smax`/`umin` |
+  | Absolute difference, SAD (`evabsdifub`, `evsad2uh`, ...) | SSE2 `psadbw`; SSSE3 `pabsb`/`pabsw` | `uabd`/`uabal` |
+  | Halfword fractional multiplies (`evmhessf`, `evmhesmf`, `evmhssfr`, ...) | SSE2 `pmaddwd` with masked lanes, `pmulhw`/`pmullw`; SSSE3 `pmulhrsw` for the rounding Q15 forms | `sqdmull`, `sqrdmulh` (saturate the -1 x -1 case, to be checked against the RTL) |
+  | Halfword dot products (`evdotphw*`, `evdotp4h*`, `evdotpha*`) | SSE2 `pmaddwd`; AVX-512 VNNI `vpdpwssd`/`vpdpwssds` | `smull`/`smlal` and `addp` |
+  | Word multiplies into ACC (`evmwsmiaa`, `evmwhssf`, `evmwlumi*`) | SSE2 `pmuludq`; SSE4.1 `pmuldq` | `smull`/`umull` |
+  | Permutes, swaps, unpacks, splats (`evperm*`, `evswap*`, `evunpkhi*`, `evsplat*`) | constant control: `__builtin_shufflevector` (`pshufb`, `pshuflw`, `punpck*`); register control: SSSE3 `pshufb` | `tbl`, `zip`/`uzp` |
+  | Saturating packs (`evsat*`) | SSE2 `packsswb`/`packuswb`; SSE4.1 `packusdw` | `sqxtn`/`uqxtn` |
+  | Divides (`evdivws`, `evdivwsf`, ...) | scalar per lane (no host SIMD integer divide) | scalar |
+
+- **What AVX/AVX2/AVX-512 width buys.** An SPE register is 64 bits, so one
+  instruction never needs more than an SSE register. AVX matters because the
+  TCG x86-64 backend needs it for inline vector code (S1); AVX-512 BW/VL
+  helps through mask registers (per-lane overflow bits) and VNNI dot
+  products. Wide vectors pay off in the test harness, which sweeps billions
+  of inputs (T8), not in a single emulated instruction.
+
+#### D11.5 EFPU2 floating point on the host FPU
+
+- **Fast-path conditions.** Every source operand is a normal number
+  (exponent field 1-254), and the result is normal: no Inf/NaN/denormal
+  inputs, no zero result, no overflow or underflow. Everything else goes to
+  `efpu-ref.c`. The fast path handles all four FRMC rounding modes and
+  FINXE=1 (it computes the truncated result, FG and FX exactly), so only
+  data-exception cases leave it.
+- **No host rounding-mode changes.** The operation runs in host double
+  precision with the host's round-to-nearest (SSE2 `addsd`/`mulsd`/
+  `divsd`/`sqrtsd`; the vector forms `evfs*` use the packed `cvtps2pd`,
+  `addpd`, `mulpd`, `divpd`, `sqrtpd` on both lanes at once; Advanced SIMD
+  `fcvtl` and `.2d` ops on aarch64). The fast path then builds the exact
+  result rounded to odd at 53 bits, and an integer routine rounds that to
+  24 bits in the FRMC mode. It reads FG, FX and inexact from the same bits.
+  Rounding to odd with at least 2 extra bits and then rounding once more
+  gives the correctly rounded result in every mode (Boldo and Melquiond,
+  rounding to odd).
+  - add/sub: `s = a + b` in double plus the TwoSum error term `e`, which is
+    exact. If `e != 0`, step `s` one unit toward the exact value when
+    needed and set its lowest bit.
+  - mul: the product of two 24-bit significands is exact in double.
+  - madd family: the exact product, then TwoSum with the addend as for add.
+    This gives the fused result; whether EFPU2 rounds the product first is
+    an open item settled by the board (T3).
+  - div and sqrt: truncate the double quotient (root) to a 24-bit candidate
+    `t`, then compute the residuals `a - t*b` and `a - m*b` with
+    `m = t + ulp/2` (`a - t*t` and `a - m*m` for sqrt). Each product has at
+    most 50 significant bits and nearly cancels `a`, so both residuals fit
+    in 53 bits and are exact in double. Their signs fix `t` if it is one unit off, and give
+    inexact, FG and FX. No host FMA is needed.
+- **Flags.** SPEFSCR is updated from the fast path's results without
+  reading MXCSR or FPCR. FINXS is sticky. When FINXE=1 and the result is
+  inexact, the helper raises the round exception with the truncated result
+  in rD, as e200z4RM 6.2.5.3 requires.
+- **Build flags.** `efpu-fast.c` is compiled with `-ffp-contract=off` and
+  never with `-ffast-math`, so the compiler cannot fuse or reorder the
+  TwoSum and residual steps. QEMU supports only 64-bit hosts
+  (`supported_cpus` in `meson.build`), so x87 excess precision does not
+  arise.
+- **Switch.** `-cpu e200z4251n3,efpu-fast=off` forces the reference path
+  for every instruction, for debugging and for T8.
+
+#### D11.6 Register state and migration
+
+`spe_acc` and `spe_fscr` stay where they are. EFPU2 adds no new state.
+`vmstate` for the e200 models carries `gprh`, ACC and SPEFSCR (the
+z4251n3 has no `gprh` contents and leaves them zero). SPE2 modify-form
+loads and stores (`evlddmx`, ...) keep their circular and bit-reversed
+address state in rA, as SPE2PIM 3.2.3 defines. They need no new CPU state.
+
+### D12. Performance budget
+
+- QEMU's TCG speed is the baseline. Work on D11 is measured with T10, not
+  guessed, and kept only when it pays.
+- Initial targets, to revise after the first T10 run:
+  - Tier A and B ops: no slower than the e500 code today.
+  - EFPU2 fast path: at least 3x faster per instruction than the reference
+    path on normal operands.
+  - Tier C helpers: at least 2x faster than a scalar C version of the same
+    helper.
+  - `efpu-fast` must stay correct on every host. A host without a usable
+    double FPU path (none known among QEMU's 64-bit hosts) uses the
+    reference path.
+
+## Milestones
+
+Each milestone ends with its exit test passing and the Status table
+updated. Q-numbers avoid confusion with the LLVM plan's M-numbers.
+
+Two tracks can run in parallel after Q3: the SoC track (Q6-Q10) and the
+SPE track (Q5, Q11). Q4 needs Q3; Q12 needs both tracks.
+
+| Milestone | Needs |
+| --- | --- |
+| Q0 Plan, branch | - |
+| Q1 CPU models, Book E, `e200-test` | Q0 |
+| Q2 SoC skeleton, boot | Q1 |
+| Q3 VLE | Q1 |
+| Q4 z4251n3 core | Q2, Q3 |
+| Q5 EFPU2 and SPE 1.1 engine | Q1 (Q3 for VLE tests) |
+| Q6-Q10 SoC peripherals | Q4 |
+| Q11 SPE2 and `e200z760n3` | Q5 |
+| Q12 Tooling, LLVM integration | Q5, Q10, Q11 |
+| Q13 Later | - |
+
+### Q0: Plan and fork branch
+
+- [x] This plan (`plans/qemu-mpc5744p.md`).
+- [x] Create `e200-vle-mpc5744p` from `master`.
+- [ ] Add `README.e200` with a pointer to this plan and the fork-only rule.
+- [ ] Set up `build-e200` (debug and release) and confirm the stock ppc
+      tests pass.
+
+Exit: `qemu-system-ppc -M none` builds and the stock ppc tests pass.
+
+### Q1: e200 CPU models running Book E code
+
+- [ ] Re-add the e200 family (D2) with `e200z446n3`: SPRs from e200z4RM
+      ch. 2, MSR mask, `POWERPC_MMU_BOOKE206` with a 16-entry TLB1 and reset
+      TLB entry 0 (10.6.7), IVOR exception model (D4), Book E timers via
+      `ppc_booke_timers_init`, SPE 1.1 and EFPU2 flags (still running the
+      e500 SPE code until Q5).
+- [ ] `e200z4251n3` class with its SPRs (Table 7-2), fixed-offset vectors
+      (15.8.5), no timebase. Not usable before Q3, since it has no Book E.
+- [ ] `e200z760n3` class: SPRs from e200z760RM, 64-entry TLB, flags with
+      `PPC2_SPE2` (SPE2 rows raise illegal until Q11).
+- [ ] Remove the dangling `e200` alias or point it at `e200z4251n3`.
+- [ ] `e200-test` machine: RAM, the test device, a trivial UART, any of the
+      three CPUs. It stays after Q2, as the machine for LLVM test runs and
+      the D11 tests.
+
+Exit: Book E programs built by clang `-mcpu=e200z4` without VLE run on
+`e200z446n3`: ALU, loads/stores, `isel`, `lmw`/`stmw`, `sc`, program and
+alignment interrupts, DEC interrupt.
+
+### Q2: SoC skeleton and boot
+
+- [ ] `mpc5744p_soc` and `devkit-mpc5744p` (D6): memories, aliases,
+      unimplemented-device slots for all of Table 5-1.
+- [ ] SSCM boot search (56.4.5) and image loading (ELF, raw flash; S19 and
+      HEX through `objcopy -O binary` in the runner).
+- [ ] LINFlexD in UART buffer mode, polled (enough for `TransmitData`).
+- [ ] The test device.
+- [ ] SWT_0 functional (unlock keys, disable, timeout reset), since every
+      startup touches it first.
+
+Exit: an LLVM-built Book E image boots from its RCHW on `-cpu e200z446n3`
+and prints over `serial0`.
+
+### Q3: VLE
+
+- [ ] `vle16.decode`/`vle32.decode` covering every instruction in VLEPEM
+      Table B-3, plus e200z4RM 3.11-3.15 (`e_dnh`/`se_dnh`, `e_lmv*`/
+      `e_stmv*`, the byte and halfword reservations).
+- [ ] Fetch loop, shared opcode 4/31 paths with the allow-list,
+      branch/return masking, ESR[VLEMI], ISI cases (D3).
+- [ ] VLE mode per page on the MMU cores (`extra.ppc.vle`, `tb_flush` on
+      VLE changes) and fixed VLE on `e200z4251n3`.
+- [ ] The VLE disassembler.
+- [ ] Remaining core items: `wait`, `dnh`, L1CSR0/1 and BUCSR self-clearing
+      bits, HID0, DMEM.
+
+Exit: T1 and T2 pass; the DEVKIT `startup.S` reaches `main` in
+`Hello_World` on `e200z4251n3` (Q6 modules stubbed as R).
+
+### Q4: e200z4251n3 core completion
+
+- [ ] The MPU (D5).
+- [ ] Fixed-offset interrupt delivery with the INTC hardware vectoring hook
+      (D4).
+- [ ] Debug resources: DBCR0-8, IAC1-8, DAC1-4, DVC as QEMU breakpoints and
+      watchpoints, debug interrupt, DBSR (chapter 15 and Table 7-2).
+- [ ] Performance monitor counters for the events QEMU can count
+      (instructions, cycles under icount, interrupts); others read zero and
+      log.
+- [ ] Machine check sources: bus error (D4); ECC errors from MEMU/EIM come
+      in Q10.
+
+Exit: MPU and interrupt tests (T3 list) pass in QEMU.
+
+### Q5: EFPU2 and SPE 1.1 engine
+
+- [ ] `efpu-ref.c`: all EFPU2 scalar and vector instructions of e200z4RM
+      Tables 6-16 and 6-17 with mode 0 results, SPEFSCR, and the data and
+      round exceptions (D11.1, D4).
+- [ ] `spe-ref.c`: all SPE 1.1 instructions of SPEPEM, including the
+      fractional, saturating and accumulating multiplies that QEMU leaves
+      as `speundef`.
+- [ ] `spe.decode` and its `trans_` functions (D11.2), reachable from Book E
+      and VLE; the e200 models switch to it, e500 stays on `GEN_SPE`.
+- [ ] Tier A and B inline code; tier C helpers on the portable SIMD layer
+      (`spe-simd.h`, element-order macros).
+- [ ] `efpu-fast.c` (D11.5) behind `efpu-fast=on`, the default only after
+      T8 passes.
+- [ ] T8 harness and the first T9 cases; T10 benchmarks with a baseline
+      run.
+- [ ] Tuned x86-64 and aarch64 helper variants for the families where T10
+      shows the baseline is the bottleneck, plus the new `cpuinfo` bits.
+
+Exit: T8 passes exhaustively for the unary EFPU2 instructions and on the
+random and edge corpus for the binary and ternary ones; T9 passes for SPE
+1.1 on `e200z446n3`; `TSENS_MPC5744P` produces the same temperature text
+with `efpu-fast=on` and `off`; T10 meets the D12 targets or the misses are
+recorded with their cause.
+
+### Q6: Clocks, modes, reset, platform
+
+Modules (fidelity): MC_ME (S: mode transitions with the key sequence,
+`GS.S_MTRANS`, peripheral run configurations, STOP/HALT as CPU halt until a
+wakeup), MC_CGM (S, Clock outputs), PLLDIG (S, Clock outputs), XOSC and
+IRCOSC (S), MC_RGM (F: functional and destructive resets through
+`qemu_system_reset_request`, reset status), MC_PCU/PMC (R), SSCM (R plus
+boot status), PFLASH (R), PRAMC (R), PCM (R), PBRIDGE_0/1 (R; access control
+later if needed), XBAR (R), XBIC_0/1 (R), SMPU_0 (R first, F if an example
+depends on a violation), CMU_0-4 (R).
+
+- [ ] Modules above.
+
+Exit: `Hello_World` and `Hello_World_PLL` reach their main loop with the
+red LED on, and after `system160mhz()` the modelled system clock is
+160 MHz (trace event or QOM property).
+
+### Q7: Interrupts, timers, GPIO
+
+- [ ] INTC_0 (F, ch. 21): software and hardware vector modes, priorities,
+      PSR, CPR, IACKR/EOIR with the priority stack, software interrupts
+      (SSCIR).
+- [ ] PIT_0 (F, ch. 44), STM_0 (F, ch. 42), SWT_0 interrupt-then-reset
+      mode.
+- [ ] SIUL2 (F, ch. 16): MSCR/IMCR muxing, GPDO/GPDI/PGPDO/PGPDI/MPGPDO,
+      MIDR1/2, external interrupts (EIRQ) to INTC, GPIO lines to the board's
+      LEDs and buttons (QOM properties so tests can read the LEDs and press
+      SW1/SW2).
+- [ ] REG_PROT (F, ch. 71) for SIUL2: soft and hard locks, protected writes
+      become transfer errors.
+- [ ] WKPU (F, ch. 72): wakeup and NMI to the core.
+
+Exit: `Hello_World_PLL_Interrupt`, `LP_STOP_MPC5744P` and
+`SIUL_RegisterProtection_MPC5744P` behave as their descriptions say.
+
+### Q8: Communication and DMA
+
+- [ ] LINFlexD_0/1 (F, ch. 52): UART buffer and FIFO modes, DMA requests,
+      interrupts, the BDRL/BDRM access rules of Tables 52-3/52-4; LIN master
+      and slave with a LIN-frame chardev protocol so two QEMU instances (or
+      a test script) form a LIN bus.
+- [ ] eDMA DMA_0 (F, ch. 22): 32 channels, TCDs, minor/major loops,
+      linking, scatter-gather, interrupts; DMAMUX_0/1 (F, ch. 23).
+- [ ] DSPI_0-3 (F, ch. 49): master/slave, PUSHR/POPR FIFOs, DMA, SSI bus;
+      DSPI_1 wired to DSPI_2 like the example's jumpers (`spi-jumpers=on`).
+- [ ] FlexCAN CAN_0-2 (F, ch. 45) from `hw/net/can/flexcan.c`: big-endian
+      registers, the MPC5744P message-buffer count and RAM layout, MB lock
+      rules (45.4.6.3), on one `can-bus` that a host SocketCAN can join.
+
+Exit: `LINFlexD_UART`, `LINFlexD_LIN_Master`/`Slave` (two instances),
+`eDMA`, `SPI`, `SPI_DMA`, `FlexCAN` and `XBIC_DMA` (XBIC as R) run.
+
+### Q9: Analog, motor control, timers
+
+- [ ] ADC_0-3 (F, ch. 35-36): normal/injected chains, CDR with VALID
+      clear-on-read (36.4.19), ISR/IMR, thresholds; input voltages as QOM
+      properties (the DEVKIT potentiometer, Vbg).
+- [ ] TSENS (ch. 37): temperature property to ADC channel values through
+      the chapter's formula and the UTEST calibration words; a default
+      UTEST image with documented placeholder constants.
+- [ ] eTimer_0-2 (F, ch. 39): count, compare, capture, interrupts; capture
+      inputs from SIUL2 pins or another timer's output.
+- [ ] FlexPWM_0/1 (ch. 40), SGEN_0 (ch. 38), CTU_0/1 (ch. 41): registers,
+      counters, reload and interrupts; outputs as GPIO edges where an
+      example observes them.
+
+Exit: `ADC`, `TSENS`, `eTimer`, `eTimer_Freq_Measurement` and
+`SGEN_FlexPWM` run.
+
+### Q10: Safety and flash
+
+- [ ] FCCU (F, ch. 69/3): state machine (CONFIG, NORMAL, ALARM, FAULT),
+      keys, fault injection, NCF status, error-out to the red LED path the
+      example uses.
+- [ ] MEMU (F, ch. 68), EIM (F, ch. 24): error reporting tables, ECC error
+      injection producing machine checks or MEMU records.
+- [ ] C55FMC (F, ch. 32): program and erase interlocks, block locks, UTEST
+      writes, ECC; the flash ROM device changes on program/erase.
+- [ ] STCU2 (R), CRC_0 (F, ch. 67), DCF records (ch. 9): defaults only.
+
+Exit: `FCCU` and `FLASH_ECC_Error_Injection` run, including their exception
+handlers.
+
+### Q11: SPE2 and `e200z760n3`
+
+- [ ] Copy `spe2-encodings.tsv` into `plans/data/` (D9) and write
+      `gen-spe2-decode.py`; tag every row with a family (element size,
+      signedness, saturate, fractional, rounding, accumulate mode `a`, `aa`,
+      `an`, `aaw`, `anw`, `aa3`, operand form).
+- [ ] `spe2.decode` and `trans_` templates per family; SPE2 modify-form
+      loads and stores (linear, circular, bit-reversed; SPE2PIM 3.2.3).
+- [ ] `spe-ref.c` for every SPE2 row, from the SPE2PIM RTL; the RTL-to-Python
+      model (D11.1) and the T9 comparison for each family.
+- [ ] Tier B/C code for SPE2 on the portable SIMD layer, then tuned variants
+      where T10 shows a gain (table in D11.4).
+- [ ] `e200z760n3` passes the Q1 Book E tests and runs SPE2 programs built
+      by the LLVM fork (`-mcpu=e200z7 -mspe2`) on `e200-test`.
+
+Exit: every row of `spe2-encodings.tsv` decodes (T1 against `llvm-objdump`)
+and passes T9; the LLVM fork's SPE2 intrinsic tests, compiled and run on
+`e200-test`, match the Python model.
+
+### Q12: Tooling and LLVM integration
+
+- [ ] `plans/tools/e200_qemu_run.sh` (in the LLVM fork): runs an ELF on
+      `e200-test` or `devkit-mpc5744p` with the test device, icount and
+      `serial0` on stdout; the exit code is the test result.
+- [ ] compiler-rt builtins tests with `COMPILER_RT_EMULATOR` set to the
+      runner; LLVM test-suite `SingleSource` with `TEST_SUITE_RUN_UNDER`;
+      the SPE/SPE2 intrinsic tests.
+- [ ] `e200_devkit_check.sh` gains a `qemu` stage (T6).
+- [ ] Board signature suite (T3) runs on QEMU and on the DEVKIT.
+- [ ] `docs/system/ppc/devkit-mpc5744p.rst` and `docs/system/ppc/e200.rst`
+      in the fork: options (`-cpu`, `efpu-fast`, `strict-access`,
+      `test-device`), wiring, limits.
+
+Exit: all 20 examples pass T5 with both toolchains; T3 matches the board.
+
+### Q13: Later
+
+Other e200 cores and boards the LLVM plan covers (e200z0/z1/z3/z6/z7,
+MPC5748G multicore), e500 on the new SPE engine, ENET_0 from `imx_fec.c`,
+FlexRay, SENT, SIPI/LFAST, LSP once documented, BAM serial boot, spike S1 if
+it was deferred.
+
+## Peripheral coverage
+
+| Module | Base | RM ch. | Fidelity | Q | Examples that need it |
+| --- | --- | --- | --- | --- | --- |
+| SWT_0 | 0xFC050000 | 43 | F | Q2 | all (startup) |
+| LINFlexD_1 / LINFlexD_0 | 0xFFE90000 / 0xFBE84000 | 52 | F | Q2, Q8 | 12 (UART), LIN pair |
+| MC_ME | 0xFFFB8000 | 59 | S | Q6 | 19 (all but Hello_World) |
+| MC_CGM, IRCOSC, XOSC, PLLDIG | 0xFFFB0000 (+0x000, +0x080, +0x100, +0x700) | 25, 27-29 | S | Q6 | all |
+| MC_RGM, MC_PCU/PMC | 0xFFFA8000, 0xFFFA0000/0xFFFA0400 | 54, 57-58 | F, R | Q6 | all (reset status) |
+| PFLASH, PRAMC, PCM | 0xFC030000, 0xFC020000, 0xFC028000 | 31, 30, 7.3 | R | Q6 | Hello_World* |
+| PBRIDGE_0/1, XBAR_0, SMPU_0 | 0xFC000000/0xF8000000, 0xFC004000, 0xFC010000 | 19, 17, 20 | R | Q6 | eDMA, SPI* |
+| XBIC_0/1 | 0xFC018000, 0xFC034000 | 18 | R | Q6 | XBIC_DMA |
+| INTC_0 | 0xFC040000 | 21 | F | Q7 | all |
+| PIT_0 | 0xFFF84000 | 44 | F | Q7 | PLL_Interrupt, LP_STOP, TSENS, eTimer_Freq |
+| STM_0 | 0xFC068000 | 42 | F | Q7 | (RTOS ticks) |
+| SIUL2 (+REG_PROT) | 0xFFFC0000 | 16, 71 | F | Q7 | all |
+| WKPU | 0xFFF98000 | 72 | F | Q7 | LP_STOP |
+| DMA_0, DMAMUX_0/1 | 0xFC0A0000, 0xFFF6C000/0xFBF6C000 | 22, 23 | F | Q8 | eDMA, SPI_DMA, XBIC_DMA, Hello_World* |
+| DSPI_0-3 | 0xFFE70000, 0xFFE74000, 0xFBE70000, 0xFBE74000 | 49 | F | Q8 | SPI, SPI_DMA |
+| CAN_0-2 | 0xFFEC0000, 0xFFEC4000, 0xFFEC8000 | 45 | F | Q8 | FlexCAN |
+| ADC_0-3, TSENS | 0xFBE00000, 0xFFE04000, 0xFBE08000, 0xFFE0C000 | 35-37 | F | Q9 | ADC, TSENS |
+| ETIMER_0-2 | 0xFBC20000, 0xFFC24000, 0xFBC28000 | 39 | F | Q9 | eTimer, eTimer_Freq |
+| FlexPWM_0/1, SGEN_0, CTU_0/1 | 0xFBC00000/0xFFC04000, 0xFBC40000, 0xFBC10000/0xFFC14000 | 40, 38, 41 | F (partial) | Q9 | SGEN_FlexPWM |
+| FCCU, MEMU, EIM | 0xFBF58000, 0xFFF50000, 0xFC07C000 | 69, 68, 24 | F | Q10 | FCCU, FLASH_ECC |
+| C55FMC | 0xFFFE0000 | 32 | F | Q10 | FLASH_ECC |
+| CRC_0, STCU2 | 0xFFF64000, 0xFFF44000 | 67, 70 | F, R | Q10 | - |
+| SSCM, BAM | 0xFFFF8000, 0xFFFFC000 | 56, 55 | R, boot logic | Q2 | boot |
+| ENET_0, FLEXRAY_0, SRX_0/1, SIPI_0, LFAST_0 | Table 5-1 | 53, 50, 51, 47, 48 | unimplemented | Q13 | - |
+
+Base addresses come from the first draft and were spot-checked against
+Table 5-1 for SWT_0, LINFlexD_1, INTC_0, STM_0, PIT_0 and SIUL2. Each
+device's implementation step re-checks its own base.
+
+## Testing
+
+- **T1 Decode agreement.** Assemble every VLE, SPE and SPE2 line of the
+  LLVM MC tests (`llvm/test/MC/PowerPC/*vle*`, `*e200*`, `*spe*`) plus a
+  generated sweep of all VLEPEM Table B-3 forms and all
+  `spe2-encodings.tsv` rows with random operands, using the LLVM fork's
+  `llvm-mc`. Disassemble with QEMU's disassembler and `llvm-objdump`. Any
+  difference is settled against the manual and the loser is fixed (an LLVM
+  bug goes to `plans/ppc-vle-e200.md`).
+- **T2 VLE = Book E.** On `e200z446n3`, a generator emits pairs of a VLE
+  instruction and the Book E instruction (or sequence) VLEPEM says it equals
+  (`e_add16i` and `addi`, `se_slw` and `slw`, SCI8 forms and the expanded
+  immediate, `e_cmph` and its sequence, ...), runs both with random inputs
+  in one image (one VLE page, one Book E page), and compares GPRs, CR, XER,
+  LR and CTR.
+- **T3 Board signatures.** Programs that run instruction sequences,
+  interrupts and MPU cases and print a signature over LINFlexD_1, run on the
+  DEVKIT (`make flash`) and on QEMU; the signatures must match. Cases: VLE
+  ALU/CR corner cases, EFPU2 default results and SPEFSCR bits (including FG
+  and FX after non-exception instructions and the `efsmadd` rounding),
+  `e_lmv*`, alignment/program/system-call interrupts with SRR0/SRR1/ESR, MPU
+  violations, and a probe that prints PVR, SVR, PIR, MMUCFG, MPU0CFG,
+  L1CFG0, DMEMCFG0 and SIUL2_MIDR1/2 (fills Open items).
+- **T4 qtests.** One `tests/qtest/mpc5744p-<dev>-test.c` per F device:
+  reset values from the RM tables, key sequences, interrupt and DMA
+  behaviour, access-size errors.
+- **T5 Examples.** `tests/functional/ppc/test_devkit_mpc5744p.py` boots
+  each DEVKIT example (LLVM and GCC builds from a local build directory
+  given by an environment variable; no network assets) and checks UART
+  text, LED state (QMP `qom-get`), CAN frames and LIN responses.
+- **T6 GCC vs LLVM, dynamically.** The board check's `qemu` stage runs both
+  images of each example under the `mpc5744p-mmio` plugin and compares UART
+  output and the sequence of device-register accesses, each checked against
+  `mpc5744p_access_rules.tsv`.
+- **T7 No regressions.** `make check-tcg`, `make check-functional-ppc` and
+  the ppc qtests pass on the branch after each milestone, including the
+  e500 functional test (`test_mpc8544ds.py`), which runs on the untouched
+  legacy SPE path.
+- **T8 EFPU fast path = reference.** A host unit test
+  (`tests/unit/test-ppc-efpu.c`) runs `efpu-fast.c` against `efpu-ref.c`:
+  - unary instructions (`efssqrt`, conversions, `efscfh`, ...): all 2^32
+    inputs in all four FRMC modes;
+  - binary and ternary instructions: 10^9 random inputs per mode, biased
+    toward exponent differences of 20-35, near-halfway significands,
+    products near the overflow and underflow thresholds, and powers of
+    two;
+  - every vector form against two scalar calls.
+  The sweeps use every host core and the widest SIMD the host has; they
+  run in the release build as a long test, and a 10^6 subset runs in
+  `make check-unit`.
+- **T9 SPE/SPE2 helper = reference = manual.** For each SPE 1.1 and SPE2
+  family, generated cases compare three things: the tier B/C code (each
+  host variant, forced in turn with a test-only `cpuinfo` mask), the C
+  reference, and the Python model from the SPE2PIM/SPEPEM RTL. Lane value
+  classes: 0, 1, -1, min, max, min+1, max-1, 0x8000/0x80 fractional -1, and
+  random. Each case also compares ACC and SPEFSCR. Guest-level copies of a
+  subset run on `e200-test` to cover decode and writeback.
+- **T10 Performance.** Kernels built by the LLVM fork and run on
+  `e200-test` without `-icount`: FIR and IIR filters (SPE fractional
+  MACs), complex FFT radix-2 (SPE2 dot products), 8-bit SAD block search
+  (SPE2), EFPU2 matrix multiply and `sqrt`/`div` loops, and the DEVKIT TSENS
+  loop. Each is reported as guest MIPS and host ns per guest instruction
+  for: reference only, fast paths on, each tuned variant, and S1 if built.
+  Results go into this plan's Status section with the host CPU model.
+
+## Status
+
+| Milestone | State |
+| --- | --- |
+| Q0 Plan and fork branch | plan written (2026-12-03), branch `e200-vle-mpc5744p` created; README and build not done |
+| Q1 CPU models, Book E | not started |
+| Q2 SoC skeleton, boot | not started |
+| Q3 VLE | not started |
+| Q4 e200z4251n3 core | not started |
+| Q5 EFPU2 and SPE 1.1 engine | not started |
+| Q6 Clocks, modes, platform | not started |
+| Q7 Interrupts, timers, GPIO | not started |
+| Q8 Communication, DMA | not started |
+| Q9 Analog, motor control | not started |
+| Q10 Safety, flash | not started |
+| Q11 SPE2, e200z760n3 | not started |
+| Q12 Tooling, LLVM integration | not started |
+
+## Open items
+
+- **IDs.** PVR, SVR and PIR reset values of the e200z4251n3 are not in
+  MPC5744PRM; Table 7-2 gives only the SPR numbers. SIUL2_MIDR1/MIDR2 are in
+  Table 7-3 (7.4.1.2): MIDR1 = 0x5744_3413 (mask 1N15P) or 0x5744_3412
+  (1N65H) in the 144 LQFP package, 0x5744_4013/0x5744_4012 in the 257
+  MAPBGA; MIDR2 = 0x3900_5000. The board's package and mask set and the SPR
+  values come from the T3 probe; the model takes them as properties with
+  the probe's values as defaults. PVRs for z446n3 and z760n3 come from their
+  manuals or stay documented placeholders.
+- **FG/FX.** e200z4RM Table 6-1 says FG/FX are "supplied for use by the
+  Floating-point Round exception handler"; the instruction pages describe
+  them for the inexact case. Whether they change on every instruction when
+  FINXE=0 is settled by T3. The fast path computes them either way, so
+  either answer is cheap.
+- **`efsmadd` rounding.** The page writes `(RA Xfp RB) +sp RD` and talks of
+  an "intermediate product". Fused or rounded product is settled by T3;
+  D11.5 supports both.
+- **Board documents.** The DEVKIT-MPC5744P user guide and schematic are not
+  in `reference/`. The potentiometer's ADC channel, the CAN/LIN transceiver
+  wiring and the OpenSDA details come from the examples' comments until
+  they are added.
+- **LSP** (D10): get NXP's LSP APU document, or black-box probe NXP
+  `as -mlsp` for encodings (the SPE2 approach) plus board signature tests
+  for semantics.
+- **SPE2 semantics.** SPE2PIM's RTL has known errata (`plans/spe2pim.md`)
+  and one self-contradiction (3.6.1.4 vs 3.2.3; follow 3.2.3). No SPE2
+  hardware is at hand (z760n3 is on MPC5674F), so SPE2 results are checked
+  against the manual's RTL only, not against silicon.
+- **SPE 1.1 differences** between QEMU's e500 code and e200z446n3 are
+  listed from SPEPEM and e200z4RM ch. 7 in Q5.
+- **`e_sc` and `se_rfgi`** appear in PowerISA 2.07B Book VLE but in none of
+  the e200 manuals (`plans/ppc-vle-e200.md` Open items); all three models
+  treat them as illegal.
+- **Not modelled:** the lockstep checker core (its only visible effect is
+  through FCCU fault injection, which Q10 models directly), Nexus/JTAG,
+  cache contents and timing, BAM serial boot, DCF records beyond defaults.
+
+## Risks
+
+| Risk | Effect | Mitigation |
+| --- | --- | --- |
+| Shared translator changes break other ppc CPUs | regressions in upstream machines on the branch | VLE and SPE paths gated by new CPU flags; e500 keeps `GEN_SPE`; T7 after each milestone |
+| Fast path differs from the reference in a corner case | wrong guest results that only show in rare data | D11.5 conditions are narrow; T8 is exhaustive where possible; `efpu-fast=off` switch; the slow-path trace event shows what left the fast path |
+| SPE2 encodings or RTL wrong | SPE2 code misbehaves with no silicon to compare | T1 against `llvm-objdump` (same probe data, so this catches decode bugs, not probe bugs); T9 against RTL; errata list kept current |
+| S1 register-file change is invasive | rebase pain against upstream | S1 is a measured spike, adopted only above the D12 gain threshold |
+| Peripheral scope grows | the board track drags | fidelity tiers (D7); each example names the modules it needs; unimplemented devices log instead of failing |
+| Fork rules | work offered upstream by mistake | header comment in every new file, `README.e200`, fork-only rule in Ground rules |
