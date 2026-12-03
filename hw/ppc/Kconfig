@@ -148,6 +148,12 @@ config MAC_NEWWORLD
     select UNIN_PCI
     select FW_CFG_PPC
 
+config E200_TEST
+    bool
+    default y
+    depends on PPC
+    select SERIAL_MM
+
 config E500
     bool
     imply AT24C

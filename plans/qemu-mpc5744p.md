@@ -813,9 +813,14 @@ Exit: `qemu-system-ppc -M none` builds and the stock ppc tests pass.
       `PPC2_SPE2` (SPE2 rows raise illegal until Q11). Its L1CFGn values
       and any SPR differences from the z446n3 are filled in Q11.
 - [x] Remove the dangling `e200` alias or point it at `e200z4251n3`.
-- [ ] `e200-test` machine: RAM, the test device, a trivial UART, any of the
+- [x] `e200-test` machine: RAM, the test device, a trivial UART, any of the
       three CPUs. It stays after Q2, as the machine for LLVM test runs and
-      the D11 tests.
+      the D11 tests. Built as `hw/ppc/e200_test.c`: RAM at 0 (`-m`, default
+      64 MiB), a 16550 UART at 0xF0000000 on `serial0` and the external
+      input, a control device at 0xF0001000 (write the exit status at +0,
+      read "E200" at +4), Book E timers at 100 MHz, `-kernel` ELF entry,
+      and two TLB1 entries written at every reset (RAM; I/O window,
+      cache-inhibited and guarded). It refuses `e200z4251n3` until Q3.
 
 Exit: Book E programs built by clang `-mcpu=e200z4` without VLE run on
 `e200z446n3`: ALU, loads/stores, `isel`, `lmw`/`stmw`, `sc`, program and

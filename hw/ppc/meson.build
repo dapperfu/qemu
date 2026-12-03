@@ -62,6 +62,8 @@ ppc_ss.add(when: 'CONFIG_POWERNV', if_true: files(
 # PowerPC 4xx boards
 ppc_ss.add(when: 'CONFIG_PPC405', if_true: files(
   'ppe42_machine.c'))
+# e200 test machine (e200 fork only)
+ppc_ss.add(when: 'CONFIG_E200_TEST', if_true: files('e200_test.c'))
 ppc_ss.add(when: 'CONFIG_PPC440', if_true: files(
   'ppc440_bamboo.c',
   'ppc440_uc.c'))
