@@ -1,0 +1,897 @@
+/*
+ * MPC5744P LINFlexD (LIN controller with UART mode)
+ *
+ * e200 fork only (github.com/dapperfu/qemu, branch e200-vle-mpc5744p).
+ * Written with AI assistance; under docs/devel/code-provenance.rst it must
+ * never be submitted to upstream QEMU. Plan: plans/qemu-mpc5744p.md, Q2.
+ *
+ * Reference: MPC5744PRM Rev. 6, chapter 52 (register layouts 52.4,
+ * UART mode 52.3.4, interrupts Table 52-19, soft reset Table 52-18) and
+ * 7.10.6 (both instances are master/slave with 16 identifier filters, so
+ * GCR..DMARXE sit at 0x8C..0x9C).
+ *
+ * What is modelled (Q2):
+ *   - all registers with their reset values and writable fields, and the
+ *     "Initialization mode only" write rules of LINCR1, UARTCR and GCR;
+ *   - the operating modes (Sleep, Init, Normal) as seen in LINSR[LINS];
+ *   - UART buffer mode: a write of DATA0 sends TDFL + 1 bytes from BDRL and
+ *     sets UARTSR[DTF]; received bytes fill BDRM and set DRF and RMB after
+ *     RDFL + 1 bytes, with the BOF/RBLM overrun rules;
+ *   - loop back mode (LINCR1[LBKM]): transmitted bytes are also received,
+ *     and the external RX line is ignored;
+ *   - the BDRL/BDRM access rules of Tables 52-3 and 52-4 (IPS transfer
+ *     error) and the RX, TX and error interrupt outputs.
+ * Not modelled yet: LIN frames (Q8), UART FIFO mode and DMA (Q8), character
+ * timing, parity and the UART timeout counter (S2), GCR bit order and
+ * inversion. Each logs LOG_UNIMP when software turns it on.
+ *
+ * Transfers are instantaneous. Until S2 adds character timing the receiver
+ * holds incoming bytes in the chardev while a received frame waits for
+ * software (UARTSR[DRF] set), instead of overrunning as the chip would.
+ *
+ * Copyright (c) 2026 the e200 fork authors.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/bitops.h"
+#include "qemu/log.h"
+#include "qemu/module.h"
+#include "hw/char/mpc5744p_linflexd.h"
+#include "hw/core/irq.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/core/qdev-properties-system.h"
+#include "migration/vmstate.h"
+#include "trace.h"
+
+/* Register offsets (MPC5744PRM 52.4, master/slave layout) */
+#define A_LINCR1    0x00
+#define A_LINIER    0x04
+#define A_LINSR     0x08
+#define A_LINESR    0x0C
+#define A_UARTCR    0x10
+#define A_UARTSR    0x14
+#define A_LINTCSR   0x18
+#define A_LINOCR    0x1C
+#define A_LINTOCR   0x20
+#define A_LINFBRR   0x24
+#define A_LINIBRR   0x28
+#define A_LINCFR    0x2C
+#define A_LINCR2    0x30
+#define A_BIDR      0x34
+#define A_BDRL      0x38
+#define A_BDRM      0x3C
+#define A_IFER      0x40
+#define A_IFMI      0x44
+#define A_IFMR      0x48
+#define A_IFCR0     0x4C
+#define A_IFCR15    0x88
+#define A_GCR       0x8C
+#define A_UARTPTO   0x90
+#define A_UARTCTO   0x94
+#define A_DMATXE    0x98
+#define A_DMARXE    0x9C
+#define A_LAST      0xA0    /* "Any access to A0 ... no transfer error" */
+
+/*
+ * Bit positions below are LSB-0; the RM numbers bits MSB-0, so RM bit n of
+ * a 32-bit register is (1 << (31 - n)).
+ */
+
+/* LINCR1 (52.4.1) */
+#define LINCR1_INIT     BIT(0)
+#define LINCR1_SLEEP    BIT(1)
+#define LINCR1_RBLM     BIT(2)
+#define LINCR1_SSBL     BIT(3)
+#define LINCR1_MME      BIT(4)
+#define LINCR1_LBKM     BIT(5)
+#define LINCR1_BF       BIT(7)
+#define LINCR1_MBL      (0xfu << 8)
+#define LINCR1_AUTOWU   BIT(12)
+#define LINCR1_LASE     BIT(13)
+#define LINCR1_CFD      BIT(14)
+#define LINCR1_CCD      BIT(15)
+#define LINCR1_MODE_BITS (LINCR1_INIT | LINCR1_SLEEP)
+#define LINCR1_CONFIG   (LINCR1_RBLM | LINCR1_SSBL | LINCR1_MME | \
+                         LINCR1_LBKM | LINCR1_BF | LINCR1_MBL | \
+                         LINCR1_AUTOWU | LINCR1_LASE | LINCR1_CFD | \
+                         LINCR1_CCD)
+/* BF = 1 and SLEEP = 1; MME = 0 because generic slave = 1 (7.10.6) */
+#define LINCR1_RESET    (LINCR1_BF | LINCR1_SLEEP)
+
+/* LINIER (52.4.2) */
+#define LINIER_HRIE     BIT(0)
+#define LINIER_DTIE     BIT(1)
+#define LINIER_DRIE     BIT(2)
+#define LINIER_DBEIETOIE BIT(3)
+#define LINIER_DBFIE    BIT(4)
+#define LINIER_WUIE     BIT(5)
+#define LINIER_LSIE     BIT(6)
+#define LINIER_BOIE     BIT(7)
+#define LINIER_FEIE     BIT(8)
+#define LINIER_HEIE     BIT(11)
+#define LINIER_CEIE     BIT(12)
+#define LINIER_BEIE     BIT(13)
+#define LINIER_OCIE     BIT(14)
+#define LINIER_SZIE     BIT(15)
+#define LINIER_MASK     0x0000F9FFu
+
+/* LINSR (52.4.3) */
+#define LINSR_HRF       BIT(0)
+#define LINSR_DTF       BIT(1)
+#define LINSR_DRF       BIT(2)
+#define LINSR_DBEF      BIT(3)
+#define LINSR_DBFF      BIT(4)
+#define LINSR_WUF       BIT(5)
+#define LINSR_RDI       BIT(6)
+#define LINSR_RMB       BIT(9)
+#define LINSR_LINS_SHIFT 12
+#define LINSR_W1C       0x0008033Fu
+
+/* LINSR[LINS] values used in UART mode */
+#define LINS_SLEEP      0x0
+#define LINS_INIT       0x1
+#define LINS_IDLE       0x2
+#define LINS_DATA       0x8
+
+/* LINESR (52.4.4) */
+#define LINESR_NF       BIT(0)
+#define LINESR_BOF      BIT(7)
+#define LINESR_FEF      BIT(8)
+#define LINESR_IDPEF    BIT(9)
+#define LINESR_SDEF     BIT(10)
+#define LINESR_SFEF     BIT(11)
+#define LINESR_CEF      BIT(12)
+#define LINESR_BEF      BIT(13)
+#define LINESR_OCF      BIT(14)
+#define LINESR_SZF      BIT(15)
+#define LINESR_W1C      0x0000FF81u
+
+/* UARTCR (52.4.5) */
+#define UARTCR_UART     BIT(0)
+#define UARTCR_WL0      BIT(1)
+#define UARTCR_PCE      BIT(2)
+#define UARTCR_PC0      BIT(3)
+#define UARTCR_TXEN     BIT(4)
+#define UARTCR_RXEN     BIT(5)
+#define UARTCR_PC1      BIT(6)
+#define UARTCR_WL1      BIT(7)
+#define UARTCR_TFBM     BIT(8)
+#define UARTCR_RFBM     BIT(9)
+#define UARTCR_RDFL_SHIFT 10
+#define UARTCR_TDFL_SHIFT 13
+#define UARTCR_WLS      BIT(16)
+#define UARTCR_MASK     0x007FFFFFu
+#define UARTCR_ENABLES  (UARTCR_TXEN | UARTCR_RXEN)
+#define UARTCR_CONFIG   (UARTCR_MASK & ~(UARTCR_UART | UARTCR_ENABLES))
+
+/* UARTSR (52.4.6) */
+#define UARTSR_NF       BIT(0)
+#define UARTSR_DTF      BIT(1)
+#define UARTSR_DRF      BIT(2)
+#define UARTSR_TO       BIT(3)
+#define UARTSR_RFNE     BIT(4)
+#define UARTSR_WUF      BIT(5)
+#define UARTSR_RDI      BIT(6)
+#define UARTSR_BOF      BIT(7)
+#define UARTSR_FEF      BIT(8)
+#define UARTSR_RMB      BIT(9)
+#define UARTSR_OCF      BIT(14)
+#define UARTSR_SZF      BIT(15)
+#define UARTSR_W1C      0x0000FFAFu
+
+/* LINCR2 (52.4.13): IOBE, IOPE and the self-clearing requests */
+#define LINCR2_REQUESTS 0x00001F00u
+#define LINCR2_MASK     0x00006000u
+#define LINCR2_RESET    0x00006000u
+
+/* GCR (52.4.21) */
+#define GCR_SR          BIT(0)
+#define GCR_STOP        BIT(1)
+#define GCR_RDLIS       BIT(2)
+#define GCR_TDLIS       BIT(3)
+#define GCR_RDFBM       BIT(4)
+#define GCR_TDFBM       BIT(5)
+#define GCR_MASK        0x0000003Eu
+
+/* Reset values that are not zero (52.4) */
+#define LINTCSR_RESET   0x00000200u
+#define LINOCR_RESET    0x0000FFFFu
+#define LINTOCR_RESET   0x00000E2Cu     /* RTO = 0xE, HTO = 0x2C (slave) */
+#define UARTPTO_RESET   0x00000FFFu
+
+static bool linflexd_uart_mode(MPC5744PLinFlexDState *s)
+{
+    return s->uartcr & UARTCR_UART;
+}
+
+static bool linflexd_in_init(MPC5744PLinFlexDState *s)
+{
+    /* SLEEP takes priority over INIT (Figure 52-8) */
+    return (s->lincr1 & LINCR1_MODE_BITS) == LINCR1_INIT;
+}
+
+static bool linflexd_in_normal(MPC5744PLinFlexDState *s)
+{
+    return !(s->lincr1 & LINCR1_MODE_BITS);
+}
+
+static unsigned linflexd_lins(MPC5744PLinFlexDState *s)
+{
+    if (s->lincr1 & LINCR1_SLEEP) {
+        return LINS_SLEEP;
+    }
+    if (s->lincr1 & LINCR1_INIT) {
+        return LINS_INIT;
+    }
+    return s->rx_count ? LINS_DATA : LINS_IDLE;
+}
+
+/* Bytes per UART buffer-mode frame, from TDFL or RDFL (x00 = 1 .. x11 = 4) */
+static unsigned linflexd_tdfl_bytes(MPC5744PLinFlexDState *s)
+{
+    return ((s->uartcr >> UARTCR_TDFL_SHIFT) & 3) + 1;
+}
+
+static unsigned linflexd_rdfl_bytes(MPC5744PLinFlexDState *s)
+{
+    return ((s->uartcr >> UARTCR_RDFL_SHIFT) & 3) + 1;
+}
+
+/* WL = 00 is 7 data bits plus parity */
+static uint8_t linflexd_data_mask(MPC5744PLinFlexDState *s)
+{
+    return (s->uartcr & (UARTCR_WL0 | UARTCR_WL1)) ? 0xff : 0x7f;
+}
+
+static void linflexd_update_irq(MPC5744PLinFlexDState *s)
+{
+    uint32_t ier = s->linier;
+    bool rx, tx, err;
+
+    if (linflexd_uart_mode(s)) {
+        uint32_t sr = s->uartsr;
+
+        rx = ((sr & UARTSR_DRF) && (ier & LINIER_DRIE)) ||
+             ((sr & UARTSR_WUF) && (ier & LINIER_WUIE));
+        tx = (sr & UARTSR_DTF) && (ier & LINIER_DTIE);
+        err = ((sr & UARTSR_BOF) && (ier & LINIER_BOIE)) ||
+              ((sr & UARTSR_FEF) && (ier & LINIER_FEIE)) ||
+              ((sr & UARTSR_TO) && (ier & LINIER_DBEIETOIE)) ||
+              ((sr & UARTSR_SZF) && (ier & LINIER_SZIE)) ||
+              ((sr & UARTSR_OCF) && (ier & LINIER_OCIE));
+    } else {
+        uint32_t sr = s->linsr, esr = s->linesr;
+
+        rx = ((sr & LINSR_DRF) && (ier & LINIER_DRIE)) ||
+             ((sr & LINSR_HRF) && (ier & LINIER_HRIE)) ||
+             ((sr & LINSR_WUF) && (ier & LINIER_WUIE)) ||
+             ((sr & LINSR_DBFF) && (ier & LINIER_DBFIE));
+        tx = ((sr & LINSR_DTF) && (ier & LINIER_DTIE)) ||
+             ((sr & LINSR_DBEF) && (ier & LINIER_DBEIETOIE));
+        err = ((esr & LINESR_SZF) && (ier & LINIER_SZIE)) ||
+              ((esr & LINESR_OCF) && (ier & LINIER_OCIE)) ||
+              ((esr & LINESR_BEF) && (ier & LINIER_BEIE)) ||
+              ((esr & LINESR_CEF) && (ier & LINIER_CEIE)) ||
+              ((esr & (LINESR_SFEF | LINESR_SDEF | LINESR_IDPEF)) &&
+               (ier & LINIER_HEIE)) ||
+              ((esr & LINESR_FEF) && (ier & LINIER_FEIE)) ||
+              ((esr & LINESR_BOF) && (ier & LINIER_BOIE));
+    }
+
+    qemu_set_irq(s->irq[MPC5744P_LINFLEXD_IRQ_RX], rx);
+    qemu_set_irq(s->irq[MPC5744P_LINFLEXD_IRQ_TX], tx);
+    qemu_set_irq(s->irq[MPC5744P_LINFLEXD_IRQ_ERR], err);
+}
+
+/* The UART buffer-mode receiver takes bytes */
+static bool linflexd_rx_enabled(MPC5744PLinFlexDState *s)
+{
+    return linflexd_in_normal(s) && linflexd_uart_mode(s) &&
+           (s->uartcr & UARTCR_RXEN) && !(s->uartcr & UARTCR_RFBM);
+}
+
+static void linflexd_rx_byte(MPC5744PLinFlexDState *s, uint8_t byte)
+{
+    unsigned n = linflexd_rdfl_bytes(s);
+    unsigned i;
+
+    trace_mpc5744p_linflexd_rx(s->name, byte);
+    s->rx_frame[s->rx_count++] = byte & linflexd_data_mask(s);
+    if (s->rx_count < n) {
+        return;
+    }
+    s->rx_count = 0;
+
+    /* 52.4.6 BOF: a new frame while RMB is still set */
+    if (s->uartsr & UARTSR_RMB) {
+        s->uartsr |= UARTSR_BOF;
+        if (s->lincr1 & LINCR1_RBLM) {
+            /* Buffer locked: the new frame is discarded */
+            linflexd_update_irq(s);
+            return;
+        }
+    }
+    for (i = 0; i < n; i++) {
+        s->bdr[4 + i] = s->rx_frame[i];
+    }
+    s->uartsr |= UARTSR_DRF | UARTSR_RMB;
+    linflexd_update_irq(s);
+}
+
+/* 52.3.4.7: a write of DATA0 sends TDFL + 1 bytes */
+static void linflexd_uart_transmit(MPC5744PLinFlexDState *s)
+{
+    unsigned n = linflexd_tdfl_bytes(s);
+    uint8_t mask = linflexd_data_mask(s);
+    uint8_t buf[4];
+    unsigned i;
+
+    if (s->gcr & (GCR_TDFBM | GCR_TDLIS)) {
+        qemu_log_mask(LOG_UNIMP, "%s: GCR TDFBM/TDLIS not modelled; "
+                      "data sent unchanged\n", s->name);
+    }
+    for (i = 0; i < n; i++) {
+        buf[i] = s->bdr[i] & mask;
+        trace_mpc5744p_linflexd_tx(s->name, buf[i]);
+    }
+    /* XXX blocks on a slow backend; S2 moves this to a timed transmitter */
+    qemu_chr_fe_write_all(&s->chr, buf, n);
+
+    if (s->lincr1 & LINCR1_LBKM) {
+        /* Loop back: the receiver sees its own transmitter (52.3.2.2) */
+        for (i = 0; i < n; i++) {
+            if (linflexd_rx_enabled(s)) {
+                linflexd_rx_byte(s, buf[i]);
+            }
+        }
+    }
+    s->uartsr |= UARTSR_DTF;
+    linflexd_update_irq(s);
+}
+
+/* Table 52-18: fields reset by GCR[SR] */
+static void linflexd_soft_reset(MPC5744PLinFlexDState *s)
+{
+    s->linsr = 0;
+    s->linesr = 0;
+    s->uartsr = 0;
+    s->rx_count = 0;
+}
+
+/*
+ * Entering Init mode aborts transfers and resets the LINSR flags (52.4.3);
+ * UARTSR[DRF, DTF, RMB] mirror LINSR in Init mode (52.4.6).
+ */
+static void linflexd_enter_init(MPC5744PLinFlexDState *s)
+{
+    s->linsr = 0;
+    s->uartsr &= ~(UARTSR_DRF | UARTSR_DTF | UARTSR_RMB);
+    s->rx_count = 0;
+}
+
+static void linflexd_reset(DeviceState *dev)
+{
+    MPC5744PLinFlexDState *s = MPC5744P_LINFLEXD(dev);
+
+    s->lincr1 = LINCR1_RESET;
+    s->linier = 0;
+    s->linsr = 0;
+    s->linesr = 0;
+    s->uartcr = 0;
+    s->uartsr = 0;
+    s->lintcsr = LINTCSR_RESET;
+    s->linocr = LINOCR_RESET;
+    s->lintocr = LINTOCR_RESET;
+    s->linfbrr = 0;
+    s->linibrr = 0;
+    s->lincfr = 0;
+    s->lincr2 = LINCR2_RESET;
+    s->bidr = 0;
+    memset(s->bdr, 0, sizeof(s->bdr));
+    s->ifer = 0;
+    s->ifmr = 0;
+    memset(s->ifcr, 0, sizeof(s->ifcr));
+    s->gcr = 0;
+    s->uartpto = UARTPTO_RESET;
+    s->dmatxe = 0;
+    s->dmarxe = 0;
+    memset(s->rx_frame, 0, sizeof(s->rx_frame));
+    s->rx_count = 0;
+    linflexd_update_irq(s);
+}
+
+static int linflexd_can_receive(void *opaque)
+{
+    MPC5744PLinFlexDState *s = opaque;
+
+    if (!linflexd_rx_enabled(s) || (s->lincr1 & LINCR1_LBKM)) {
+        /* Bytes arriving now are lost, as on the chip */
+        return 1;
+    }
+    if (s->uartsr & UARTSR_DRF) {
+        /* Hold the rest until software takes the frame (see top) */
+        return 0;
+    }
+    return linflexd_rdfl_bytes(s) - s->rx_count;
+}
+
+static void linflexd_receive(void *opaque, const uint8_t *buf, int size)
+{
+    MPC5744PLinFlexDState *s = opaque;
+    int i;
+
+    for (i = 0; i < size; i++) {
+        if (!linflexd_rx_enabled(s) || (s->lincr1 & LINCR1_LBKM)) {
+            trace_mpc5744p_linflexd_rx_drop(s->name, buf[i]);
+            continue;
+        }
+        linflexd_rx_byte(s, buf[i]);
+    }
+}
+
+static uint32_t linflexd_bdr_word(MPC5744PLinFlexDState *s, unsigned first)
+{
+    return s->bdr[first] | (s->bdr[first + 1] << 8) |
+           (s->bdr[first + 2] << 16) | ((uint32_t)s->bdr[first + 3] << 24);
+}
+
+static uint32_t linflexd_reg_read(MPC5744PLinFlexDState *s, hwaddr reg)
+{
+    switch (reg) {
+    case A_LINCR1:
+        return s->lincr1;
+    case A_LINIER:
+        return s->linier;
+    case A_LINSR:
+        /* RDI: the RX line idles high */
+        return s->linsr | (linflexd_lins(s) << LINSR_LINS_SHIFT) | LINSR_RDI;
+    case A_LINESR:
+        return s->linesr;
+    case A_UARTCR:
+        return s->uartcr;
+    case A_UARTSR:
+        return s->uartsr | UARTSR_RDI;
+    case A_LINTCSR:
+        return s->lintcsr;
+    case A_LINOCR:
+        return s->linocr;
+    case A_LINTOCR:
+        return s->lintocr;
+    case A_LINFBRR:
+        return s->linfbrr;
+    case A_LINIBRR:
+        return s->linibrr;
+    case A_LINCFR:
+        return s->lincfr;
+    case A_LINCR2:
+        return s->lincr2;
+    case A_BIDR:
+        return s->bidr;
+    case A_BDRL:
+        return linflexd_bdr_word(s, 0);
+    case A_BDRM:
+        return linflexd_bdr_word(s, 4);
+    case A_IFER:
+        return s->ifer;
+    case A_IFMI:
+        return 0;
+    case A_IFMR:
+        return s->ifmr;
+    case A_IFCR0 ... A_IFCR15:
+        return s->ifcr[(reg - A_IFCR0) / 4];
+    case A_GCR:
+        return s->gcr;          /* SR always reads 0 */
+    case A_UARTPTO:
+        return s->uartpto;
+    case A_UARTCTO:
+        return 0;               /* timeout counter not modelled */
+    case A_DMATXE:
+        return s->dmatxe;
+    case A_DMARXE:
+        return s->dmarxe;
+    case A_LAST:
+        return 0;
+    default:
+        qemu_log_mask(LOG_GUEST_ERROR, "%s: read of reserved offset 0x%"
+                      HWADDR_PRIx "\n", s->name, reg);
+        return 0;
+    }
+}
+
+/*
+ * Tables 52-3 and 52-4: which BDRL/BDRM accesses are IPS transfer errors
+ * in UART mode. @bmask has the bytes of the access within the register.
+ */
+static bool linflexd_bdr_access_ok(MPC5744PLinFlexDState *s, hwaddr reg,
+                                   uint32_t bmask, bool is_write)
+{
+    bool halfwords = s->uartcr & UARTCR_WL1;
+    uint32_t fifo_ok = halfwords ? 0x0000ffff : 0x000000ff;
+
+    if (!linflexd_uart_mode(s)) {
+        return true;
+    }
+    if (reg == A_BDRL) {
+        if (!(s->uartcr & UARTCR_TFBM)) {
+            return true;
+        }
+        return is_write && bmask == fifo_ok;
+    }
+    /* BDRM */
+    if (is_write) {
+        return false;
+    }
+    if (!(s->uartcr & UARTCR_RFBM)) {
+        return true;
+    }
+    return bmask == fifo_ok;
+}
+
+static MemTxResult linflexd_read(void *opaque, hwaddr addr, uint64_t *data,
+                                 unsigned size, MemTxAttrs attrs)
+{
+    MPC5744PLinFlexDState *s = opaque;
+    hwaddr reg = addr & ~3;
+    unsigned shift = (4 - (addr & 3) - size) * 8;
+    uint32_t bmask = MAKE_64BIT_MASK(shift, size * 8);
+    uint32_t val;
+
+    if ((reg == A_BDRL || reg == A_BDRM) &&
+        !linflexd_bdr_access_ok(s, reg, bmask, false)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "%s: %u-byte read at 0x%" HWADDR_PRIx
+                      " is an IPS transfer error in this UART mode\n",
+                      s->name, size, addr);
+        return MEMTX_ERROR;
+    }
+    val = linflexd_reg_read(s, reg);
+    *data = (val & bmask) >> shift;
+    trace_mpc5744p_linflexd_read(s->name, addr, size, *data);
+    return MEMTX_OK;
+}
+
+/* Merge the bytes of a narrow write into a register value */
+static uint32_t merge(uint32_t old, uint32_t val, uint32_t bmask)
+{
+    return (old & ~bmask) | (val & bmask);
+}
+
+static void linflexd_write_lincr1(MPC5744PLinFlexDState *s, uint32_t nv)
+{
+    bool was_init = linflexd_in_init(s);
+    bool was_normal = linflexd_in_normal(s);
+    uint32_t old = s->lincr1;
+
+    nv &= LINCR1_MODE_BITS | LINCR1_CONFIG;
+    if (!was_init) {
+        if ((nv ^ old) & LINCR1_CONFIG) {
+            qemu_log_mask(LOG_GUEST_ERROR, "%s: LINCR1 configuration bits "
+                          "are read-only outside Initialization mode\n",
+                          s->name);
+        }
+        nv = (nv & LINCR1_MODE_BITS) | (old & LINCR1_CONFIG);
+    }
+    s->lincr1 = nv;
+
+    if (!was_init && linflexd_in_init(s)) {
+        linflexd_enter_init(s);
+    }
+    if (nv & (LINCR1_LASE | LINCR1_AUTOWU)) {
+        qemu_log_mask(LOG_UNIMP, "%s: LINCR1 LASE/AUTOWU not modelled\n",
+                      s->name);
+    }
+    if (!was_normal && linflexd_in_normal(s)) {
+        qemu_chr_fe_accept_input(&s->chr);
+    }
+    linflexd_update_irq(s);
+}
+
+static void linflexd_write_uartcr(MPC5744PLinFlexDState *s, uint32_t nv)
+{
+    uint32_t old = s->uartcr;
+    uint32_t res = old;
+    uint32_t allowed = 0;
+
+    nv &= UARTCR_MASK;
+    if (linflexd_in_init(s)) {
+        allowed |= UARTCR_UART;
+        if (old & UARTCR_UART) {
+            allowed |= UARTCR_CONFIG;
+        }
+    }
+    if (old & UARTCR_UART) {
+        allowed |= UARTCR_ENABLES;
+    }
+    if ((nv ^ old) & ~allowed) {
+        qemu_log_mask(LOG_GUEST_ERROR, "%s: UARTCR write 0x%08" PRIx32
+                      " ignored for bits 0x%08" PRIx32 " (Initialization "
+                      "mode and UARTCR[UART] = 1 needed)\n",
+                      s->name, nv, (nv ^ old) & ~allowed);
+    }
+    res = (old & ~allowed) | (nv & allowed);
+    s->uartcr = res;
+
+    if ((res & UARTCR_UART) &&
+        (res & (UARTCR_TFBM | UARTCR_RFBM | UARTCR_WLS))) {
+        qemu_log_mask(LOG_UNIMP, "%s: UART FIFO mode and special word "
+                      "length not modelled (plan Q8)\n", s->name);
+    }
+    if ((res ^ old) & (UARTCR_UART | UARTCR_RXEN | UARTCR_RFBM)) {
+        s->rx_count = 0;
+        qemu_chr_fe_accept_input(&s->chr);
+    }
+    linflexd_update_irq(s);
+}
+
+static void linflexd_write_gcr(MPC5744PLinFlexDState *s, uint32_t nv)
+{
+    if (!linflexd_in_init(s)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "%s: GCR is read-only outside "
+                      "Initialization mode\n", s->name);
+        return;
+    }
+    if (nv & GCR_SR) {
+        linflexd_soft_reset(s);
+    }
+    s->gcr = nv & GCR_MASK;
+    if (s->gcr & (GCR_RDFBM | GCR_TDFBM | GCR_RDLIS | GCR_TDLIS)) {
+        qemu_log_mask(LOG_UNIMP, "%s: GCR bit order and data inversion "
+                      "not modelled\n", s->name);
+    }
+    linflexd_update_irq(s);
+}
+
+static void linflexd_write_bdr(MPC5744PLinFlexDState *s, unsigned first,
+                               uint32_t val, uint32_t bmask)
+{
+    unsigned i;
+
+    for (i = 0; i < 4; i++) {
+        if (bmask & (0xffu << (8 * i))) {
+            s->bdr[first + i] = val >> (8 * i);
+        }
+    }
+}
+
+static MemTxResult linflexd_write(void *opaque, hwaddr addr, uint64_t data,
+                                  unsigned size, MemTxAttrs attrs)
+{
+    MPC5744PLinFlexDState *s = opaque;
+    hwaddr reg = addr & ~3;
+    unsigned shift = (4 - (addr & 3) - size) * 8;
+    uint32_t bmask = MAKE_64BIT_MASK(shift, size * 8);
+    uint32_t val = (uint32_t)data << shift;
+
+    trace_mpc5744p_linflexd_write(s->name, addr, size, data);
+
+    if ((reg == A_BDRL || reg == A_BDRM) &&
+        !linflexd_bdr_access_ok(s, reg, bmask, true)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "%s: %u-byte write at 0x%"
+                      HWADDR_PRIx " is an IPS transfer error in this UART "
+                      "mode\n", s->name, size, addr);
+        return MEMTX_ERROR;
+    }
+
+    switch (reg) {
+    case A_LINCR1:
+        linflexd_write_lincr1(s, merge(s->lincr1, val, bmask));
+        break;
+    case A_LINIER:
+        s->linier = merge(s->linier, val, bmask) & LINIER_MASK;
+        linflexd_update_irq(s);
+        break;
+    case A_LINSR:
+        s->linsr &= ~(val & bmask & LINSR_W1C);
+        linflexd_update_irq(s);
+        break;
+    case A_LINESR:
+        s->linesr &= ~(val & bmask & LINESR_W1C);
+        linflexd_update_irq(s);
+        break;
+    case A_UARTCR:
+        linflexd_write_uartcr(s, merge(s->uartcr, val, bmask));
+        break;
+    case A_UARTSR: {
+        uint32_t clear = val & bmask & UARTSR_W1C;
+
+        s->uartsr &= ~clear;
+        if (clear & UARTSR_DRF) {
+            qemu_chr_fe_accept_input(&s->chr);
+        }
+        linflexd_update_irq(s);
+        break;
+    }
+    case A_LINTCSR:
+        s->lintcsr = merge(s->lintcsr, val, bmask) & 0x00000700u;
+        break;
+    case A_LINOCR:
+        s->linocr = merge(s->linocr, val, bmask) & 0x0000FFFFu;
+        break;
+    case A_LINTOCR:
+        s->lintocr = merge(s->lintocr, val, bmask) & 0x00000F7Fu;
+        break;
+    case A_LINFBRR:
+        s->linfbrr = merge(s->linfbrr, val, bmask) & 0x0000000Fu;
+        break;
+    case A_LINIBRR:
+        s->linibrr = merge(s->linibrr, val, bmask) & 0x000FFFFFu;
+        break;
+    case A_LINCFR:
+        s->lincfr = merge(s->lincfr, val, bmask) & 0x000000FFu;
+        break;
+    case A_LINCR2: {
+        uint32_t nv = merge(s->lincr2, val, bmask);
+
+        if (nv & LINCR2_REQUESTS) {
+            qemu_log_mask(LOG_UNIMP, "%s: LIN mode requests (LINCR2 0x%08"
+                          PRIx32 ") not modelled (plan Q8)\n", s->name, nv);
+        }
+        s->lincr2 = nv & LINCR2_MASK;
+        break;
+    }
+    case A_BIDR:
+        s->bidr = merge(s->bidr, val, bmask) & 0x0000FF3Fu;
+        break;
+    case A_BDRL:
+        linflexd_write_bdr(s, 0, val, bmask);
+        if (linflexd_uart_mode(s) && (bmask & 0xff)) {
+            if (s->uartcr & UARTCR_TFBM) {
+                qemu_log_mask(LOG_UNIMP, "%s: UART FIFO mode transmit not "
+                              "modelled (plan Q8)\n", s->name);
+            } else if (linflexd_in_normal(s) &&
+                       (s->uartcr & UARTCR_TXEN)) {
+                linflexd_uart_transmit(s);
+            }
+        }
+        break;
+    case A_BDRM:
+        linflexd_write_bdr(s, 4, val, bmask);   /* LIN mode only */
+        break;
+    case A_IFER:
+        s->ifer = merge(s->ifer, val, bmask) & 0x0000FFFFu;
+        break;
+    case A_IFMR:
+        s->ifmr = merge(s->ifmr, val, bmask) & 0x000000FFu;
+        break;
+    case A_IFCR0 ... A_IFCR15: {
+        unsigned i = (reg - A_IFCR0) / 4;
+
+        s->ifcr[i] = merge(s->ifcr[i], val, bmask) & 0x0000FF3Fu;
+        break;
+    }
+    case A_GCR:
+        linflexd_write_gcr(s, merge(s->gcr, val, bmask));
+        break;
+    case A_UARTPTO:
+        s->uartpto = merge(s->uartpto, val, bmask) & 0x00000FFFu;
+        break;
+    case A_DMATXE:
+    case A_DMARXE: {
+        uint32_t *r = reg == A_DMATXE ? &s->dmatxe : &s->dmarxe;
+
+        *r = merge(*r, val, bmask) & 0x0000FFFFu;
+        if (*r) {
+            qemu_log_mask(LOG_UNIMP, "%s: DMA interface not modelled "
+                          "(plan Q8)\n", s->name);
+        }
+        break;
+    }
+    case A_IFMI:
+    case A_UARTCTO:
+        qemu_log_mask(LOG_GUEST_ERROR, "%s: write to read-only register "
+                      "0x%" HWADDR_PRIx "\n", s->name, reg);
+        break;
+    case A_LAST:
+        break;
+    default:
+        qemu_log_mask(LOG_GUEST_ERROR, "%s: write of reserved offset 0x%"
+                      HWADDR_PRIx "\n", s->name, reg);
+        break;
+    }
+    return MEMTX_OK;
+}
+
+static const MemoryRegionOps linflexd_ops = {
+    .read_with_attrs = linflexd_read,
+    .write_with_attrs = linflexd_write,
+    .endianness = DEVICE_BIG_ENDIAN,
+    .valid = {
+        .min_access_size = 1,
+        .max_access_size = 4,
+        .unaligned = false,
+    },
+    .impl = {
+        .min_access_size = 1,
+        .max_access_size = 4,
+    },
+};
+
+static const Property linflexd_properties[] = {
+    DEFINE_PROP_CHR("chardev", MPC5744PLinFlexDState, chr),
+};
+
+static const VMStateDescription vmstate_linflexd = {
+    .name = TYPE_MPC5744P_LINFLEXD,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(lincr1, MPC5744PLinFlexDState),
+        VMSTATE_UINT32(linier, MPC5744PLinFlexDState),
+        VMSTATE_UINT32(linsr, MPC5744PLinFlexDState),
+        VMSTATE_UINT32(linesr, MPC5744PLinFlexDState),
+        VMSTATE_UINT32(uartcr, MPC5744PLinFlexDState),
+        VMSTATE_UINT32(uartsr, MPC5744PLinFlexDState),
+        VMSTATE_UINT32(lintcsr, MPC5744PLinFlexDState),
+        VMSTATE_UINT32(linocr, MPC5744PLinFlexDState),
+        VMSTATE_UINT32(lintocr, MPC5744PLinFlexDState),
+        VMSTATE_UINT32(linfbrr, MPC5744PLinFlexDState),
+        VMSTATE_UINT32(linibrr, MPC5744PLinFlexDState),
+        VMSTATE_UINT32(lincfr, MPC5744PLinFlexDState),
+        VMSTATE_UINT32(lincr2, MPC5744PLinFlexDState),
+        VMSTATE_UINT32(bidr, MPC5744PLinFlexDState),
+        VMSTATE_UINT8_ARRAY(bdr, MPC5744PLinFlexDState, 8),
+        VMSTATE_UINT32(ifer, MPC5744PLinFlexDState),
+        VMSTATE_UINT32(ifmr, MPC5744PLinFlexDState),
+        VMSTATE_UINT32_ARRAY(ifcr, MPC5744PLinFlexDState,
+                             MPC5744P_LINFLEXD_NUM_FILTERS),
+        VMSTATE_UINT32(gcr, MPC5744PLinFlexDState),
+        VMSTATE_UINT32(uartpto, MPC5744PLinFlexDState),
+        VMSTATE_UINT32(dmatxe, MPC5744PLinFlexDState),
+        VMSTATE_UINT32(dmarxe, MPC5744PLinFlexDState),
+        VMSTATE_UINT8_ARRAY(rx_frame, MPC5744PLinFlexDState, 4),
+        VMSTATE_UINT32(rx_count, MPC5744PLinFlexDState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static void linflexd_init(Object *obj)
+{
+    MPC5744PLinFlexDState *s = MPC5744P_LINFLEXD(obj);
+    int i;
+
+    for (i = 0; i < MPC5744P_LINFLEXD_NUM_IRQS; i++) {
+        sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq[i]);
+    }
+    memory_region_init_io(&s->mmio, obj, &linflexd_ops, s,
+                          TYPE_MPC5744P_LINFLEXD, MPC5744P_LINFLEXD_MMIO_SIZE);
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->mmio);
+}
+
+static void linflexd_realize(DeviceState *dev, Error **errp)
+{
+    MPC5744PLinFlexDState *s = MPC5744P_LINFLEXD(dev);
+
+    s->name = object_get_canonical_path_component(OBJECT(dev));
+    if (!s->name) {
+        s->name = TYPE_MPC5744P_LINFLEXD;
+    }
+    qemu_chr_fe_set_handlers(&s->chr, linflexd_can_receive, linflexd_receive,
+                             NULL, NULL, s, NULL, true);
+}
+
+static void linflexd_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+
+    dc->desc = "MPC5744P LINFlexD (UART buffer mode; e200 fork)";
+    dc->realize = linflexd_realize;
+    dc->vmsd = &vmstate_linflexd;
+    device_class_set_legacy_reset(dc, linflexd_reset);
+    device_class_set_props(dc, linflexd_properties);
+}
+
+static const TypeInfo linflexd_info = {
+    .name          = TYPE_MPC5744P_LINFLEXD,
+    .parent        = TYPE_SYS_BUS_DEVICE,
+    .instance_size = sizeof(MPC5744PLinFlexDState),
+    .instance_init = linflexd_init,
+    .class_init    = linflexd_class_init,
+};
+
+static void linflexd_register_types(void)
+{
+    type_register_static(&linflexd_info);
+}
+
+type_init(linflexd_register_types)
