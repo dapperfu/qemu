@@ -664,7 +664,7 @@ SPE track (Q5, Q11). Q4 needs Q3; Q12 needs both tracks.
 
 - [x] This plan (`plans/qemu-mpc5744p.md`).
 - [x] Create `e200-vle-mpc5744p` from `master`.
-- [ ] Add `README.e200` with a pointer to this plan and the fork-only rule.
+- [x] Add `README.e200` with a pointer to this plan and the fork-only rule.
 - [ ] Set up `build-e200` (debug and release) and confirm the stock ppc
       tests pass.
 
