@@ -1,0 +1,49 @@
+e200 / VLE / MPC5744P fork branch
+=================================
+
+This branch (e200-vle-mpc5744p) of github.com/dapperfu/qemu adds e200z4
+CPU models, the PowerPC VLE instruction set, SPE, SPE2 and EFPU2, and a
+devkit-mpc5744p machine for the NXP DEVKIT-MPC5744P board.
+
+Fork only, never upstream
+-------------------------
+
+This branch is written with AI assistance. QEMU declines any contribution
+that includes or derives from AI-generated content
+(docs/devel/code-provenance.rst, AGENTS.md). Nothing from this branch may
+be posted to qemu-devel or offered as an upstream patch. Every new file
+says so in its header comment.
+
+Plan
+----
+
+plans/qemu-mpc5744p.md is the plan of record: design decisions D1-D12,
+milestones Q0-Q13 with TODO checkboxes, tests T1-T10, the Status table and
+open items. Companion plans live in the sibling LLVM fork:
+plans/ppc-vle-e200.md (VLE/e200 toolchain) and plans/spe2pim.md (SPE2).
+
+Build
+-----
+
+Development build (TCG debug checks on):
+
+    mkdir build-e200 && cd build-e200
+    ../configure --target-list=ppc-softmmu --enable-debug-tcg
+    make -j$(nproc)
+
+Release build, for test runs and benchmarks:
+
+    mkdir build-e200-release && cd build-e200-release
+    ../configure --target-list=ppc-softmmu --disable-debug-tcg
+    make -j$(nproc)
+
+The stock ppc tests must keep passing on this branch (plan, T7):
+
+    make check-qtest-ppc
+    make check-functional-ppc
+
+References
+----------
+
+The manuals the plan cites are in reference/, which is not tracked.
+Citations name the manual and its section, table, figure or page.
