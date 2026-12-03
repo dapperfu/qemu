@@ -94,11 +94,16 @@ static uint32_t swt_period(MPC5744PSWTState *s)
 }
 
 /* Load the down counter with the time-out period and let it run */
+static void swt_reload_in_transaction(MPC5744PSWTState *s)
+{
+    ptimer_set_limit(s->timer, swt_period(s), 1);
+    ptimer_run(s->timer, 1);
+}
+
 static void swt_reload(MPC5744PSWTState *s)
 {
     ptimer_transaction_begin(s->timer);
-    ptimer_set_limit(s->timer, swt_period(s), 1);
-    ptimer_run(s->timer, 1);
+    swt_reload_in_transaction(s);
     ptimer_transaction_commit(s->timer);
 }
 
@@ -120,6 +125,7 @@ static void swt_reset_request(MPC5744PSWTState *s, const char *why)
     watchdog_perform_action();
 }
 
+/* ptimer callback: runs inside a ptimer transaction */
 static void swt_timeout(void *opaque)
 {
     MPC5744PSWTState *s = opaque;
@@ -129,14 +135,14 @@ static void swt_timeout(void *opaque)
         s->timed_out = true;
         s->ir |= IR_TIF;
         swt_update_irq(s);
-        swt_reload(s);
+        swt_reload_in_transaction(s);
         return;
     }
     /*
      * Keep counting, so that an -action watchdog=none run sees a time-out
      * every period; a reset reloads the counter anyway.
      */
-    swt_reload(s);
+    swt_reload_in_transaction(s);
     swt_reset_request(s, "time-out");
 }
 
