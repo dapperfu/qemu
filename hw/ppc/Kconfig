@@ -153,6 +153,7 @@ config E200_TEST
     default y
     depends on PPC
     select SERIAL_MM
+    select E200_TESTDEV
 
 config E500
     bool
