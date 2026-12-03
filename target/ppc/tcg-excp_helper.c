@@ -226,6 +226,19 @@ void ppc_cpu_do_unaligned_access(CPUState *cs, vaddr vaddr,
     cpu_restore_state(cs, retaddr);
     insn = ppc_ldl_code(env, env->nip);
 
+    if (env->flags & POWERPC_FLAG_E200) {
+        /*
+         * e200 (fork only): DEAR gets the address and ESR[ST] marks a
+         * store, whatever the memory model (e200z4RM Table 5-18,
+         * MPC5744PRM 15.8.5.6)
+         */
+        env->spr[SPR_BOOKE_DEAR] = vaddr;
+        env->spr[SPR_BOOKE_ESR] = access_type == MMU_DATA_STORE ? ESR_ST : 0;
+        cs->exception_index = POWERPC_EXCP_ALIGN;
+        env->error_code = insn & 0x03FF0000;
+        cpu_loop_exit(cs);
+    }
+
     switch (env->mmu_model) {
     case POWERPC_MMU_SOFT_4xx:
         env->spr[SPR_40x_DEAR] = vaddr;

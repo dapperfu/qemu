@@ -846,6 +846,12 @@ enum {
     POWERPC_FLAG_BHRB      = 0x01000000,
     /* Use PPE42-specific behavior                                           */
     POWERPC_FLAG_PPE42     = 0x02000000,
+    /*
+     * Use e200z4-specific behavior (e200 fork only): misaligned lmw/stmw
+     * and every dcbz raise an alignment interrupt, which sets DEAR and
+     * ESR[ST] (e200z4RM 5.7.6, MPC5744PRM 15.8.5.6)
+     */
+    POWERPC_FLAG_E200      = 0x04000000,
 };
 
 /*
