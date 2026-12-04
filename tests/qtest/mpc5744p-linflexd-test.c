@@ -297,10 +297,16 @@ static void test_receive(void)
     g_usleep(50 * 1000);
     g_assert_cmphex(rd(qts, BDRM) & 0xff, ==, 'x');
 
-    /* Clear DRF only: the next frame finds RMB set, BOF, overwrite */
+    /*
+     * Clear DRF only: the next frame finds RMB set, BOF, overwrite.
+     * The waiting byte may arrive right after the write, so the receive
+     * interrupt is not looked at here: it may already be set again. The
+     * end of this test checks that clearing DRF lowers it, with no byte
+     * waiting.
+     */
     wr(qts, UARTSR, UARTSR_DRF);
-    g_assert_false(qtest_get_irq(qts, IRQ_RX));
     wait_flag(qts, UARTSR, UARTSR_DRF);
+    g_assert_true(qtest_get_irq(qts, IRQ_RX));
     g_assert_cmphex(rd(qts, BDRM) & 0xff, ==, 'y');
     g_assert_cmphex(rd(qts, UARTSR) & UARTSR_BOF, ==, UARTSR_BOF);
     g_assert_true(qtest_get_irq(qts, IRQ_ERR));
