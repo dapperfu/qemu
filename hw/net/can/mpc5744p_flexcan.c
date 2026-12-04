@@ -416,6 +416,10 @@ static void fc_reset(DeviceState *dev)
 
     memset(s->regs, 0, sizeof(s->regs));
     s->regs[R(A_MCR)] = MCR_RESET;
+    /* The global masks reset to all ones: every identifier bit compares */
+    s->regs[R(A_RXMGMASK)] = 0xffffffffu;
+    s->regs[R(A_RX14MASK)] = 0xffffffffu;
+    s->regs[R(A_RX15MASK)] = 0xffffffffu;
     fc_update_irq(s);
 }
 
