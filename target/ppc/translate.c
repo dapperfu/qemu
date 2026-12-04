@@ -172,6 +172,7 @@ struct DisasContext {
     uint32_t opcode;
     /* Routine used to access memory */
     bool pr, hv, dr, le_mode;
+    bool vle;          /* VLE instruction encoding (e200 fork) */
     bool lazy_tlb_flush;
     bool need_access_type;
     int mem_idx;
@@ -2677,10 +2678,10 @@ static void gen_goto_tb(DisasContext *ctx, unsigned tb_slot_idx,
     if (use_goto_tb(ctx, dest)) {
         pmu_count_insns(ctx);
         tcg_gen_goto_tb(tb_slot_idx);
-        tcg_gen_movi_tl(cpu_nip, dest & ~3);
+        tcg_gen_movi_tl(cpu_nip, dest & (ctx->vle ? ~1 : ~3));
         tcg_gen_exit_tb(ctx->base.tb, tb_slot_idx);
     } else {
-        tcg_gen_movi_tl(cpu_nip, dest & ~3);
+        tcg_gen_movi_tl(cpu_nip, dest & (ctx->vle ? ~1 : ~3));
         gen_lookup_and_goto_ptr(ctx);
     }
 }
@@ -5006,6 +5007,8 @@ static bool decode_legacy(PowerPCCPU *cpu, DisasContext *ctx, uint32_t insn)
     return true;
 }
 
+#include "translate/vle-impl.c.inc"
+
 static void ppc_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
 {
     DisasContext *ctx = container_of(dcbase, DisasContext, base);
@@ -5035,6 +5038,7 @@ static void ppc_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
 
     ctx->fpu_enabled = (hflags >> HFLAGS_FP) & 1;
     ctx->spe_enabled = (hflags >> HFLAGS_SPE) & 1;
+    ctx->vle = (hflags >> HFLAGS_VLE) & 1;
     ctx->altivec_enabled = (hflags >> HFLAGS_VR) & 1;
     ctx->vsx_enabled = (hflags >> HFLAGS_VSX) & 1;
     ctx->tm_enabled = (hflags >> HFLAGS_TM) & 1;
@@ -5087,6 +5091,21 @@ static void ppc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
               ctx->base.pc_next, ctx->mem_idx, (int)msr_ir);
 
     ctx->cia = pc = ctx->base.pc_next;
+    if (ctx->vle) {
+        if (!vle_translate_insn(cpu, ctx)) {
+            gen_invalid(ctx);
+        }
+        /* End the TB before an instruction that may cross a page boundary */
+        pc = ctx->base.pc_next;
+        if (ctx->base.is_jmp == DISAS_NEXT &&
+            (pc & ~TARGET_PAGE_MASK) >= TARGET_PAGE_SIZE - 2) {
+            ctx->base.is_jmp = DISAS_TOO_MANY;
+        }
+        if (ctx->base.is_jmp == DISAS_NEXT && !(pc & ~TARGET_PAGE_MASK)) {
+            ctx->base.is_jmp = DISAS_TOO_MANY;
+        }
+        return;
+    }
     insn = translator_ldl_end(env, dcbase, pc, mo_endian);
     ctx->base.pc_next = pc += 4;
 

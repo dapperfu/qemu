@@ -165,6 +165,9 @@ static uint32_t hreg_compute_hflags_value(CPUPPCState *env)
     if (msr_is_64bit(env, msr)) {
         hflags |= 1 << HFLAGS_64;
     }
+    if (env->insns_flags2 & PPC2_VLE_ONLY) {
+        hflags |= 1 << HFLAGS_VLE;
+    }
     if ((ppc_flags & POWERPC_FLAG_SPE) && (msr & (1 << MSR_SPE))) {
         hflags |= 1 << HFLAGS_SPE;
     }
