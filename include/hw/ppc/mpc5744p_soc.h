@@ -13,9 +13,13 @@
 #include "qemu/units.h"
 #include "hw/core/sysbus.h"
 #include "hw/core/clock.h"
+#include "hw/adc/mpc5744p_adc.h"
 #include "hw/char/mpc5744p_linflexd.h"
+#include "hw/intc/mpc5744p_intc.h"
 #include "hw/misc/e200_testdev.h"
 #include "hw/misc/mpc5744p_sscm.h"
+#include "hw/net/mpc5744p_flexcan.h"
+#include "hw/timer/mpc5744p_pit.h"
 #include "hw/watchdog/mpc5744p_swt.h"
 #include "target/ppc/cpu-qom.h"
 #include "qom/object.h"
@@ -44,7 +48,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(MPC5744PSoCState, MPC5744P_SOC)
 /* Modelled peripherals */
 #define MPC5744P_LINFLEXD0_BASE     0xFBE84000
 #define MPC5744P_LINFLEXD1_BASE     0xFFE90000
+#define MPC5744P_INTC_BASE          0xFC040000
 #define MPC5744P_SWT0_BASE          0xFC050000
+#define MPC5744P_ADC1_BASE          0xFFE04000
+#define MPC5744P_CAN0_BASE          0xFFEC0000
+#define MPC5744P_CAN_STRIDE         0x4000
+#define MPC5744P_PIT0_BASE          0xFFF84000
 #define MPC5744P_SSCM_BASE          0xFFFF8000
 #define MPC5744P_BAM_BASE           0xFFFFC000
 /* Emulator-only test device, in a slot Table 5-1 lists as reserved */
@@ -53,6 +62,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(MPC5744PSoCState, MPC5744P_SOC)
 #define MPC5744P_IRCOSC_HZ          16000000
 
 #define MPC5744P_NUM_LINFLEXD       2
+#define MPC5744P_NUM_FLEXCAN        3
+
+/* INTC vectors (MPC5744PRM Table 7-22) */
+#define MPC5744P_IRQ_PIT0_CH0       226
+#define MPC5744P_IRQ_CAN0           520
+#define MPC5744P_IRQ_CAN_STRIDE     13
 #define MPC5744P_NO_KERNEL_ENTRY    UINT64_MAX
 
 struct MPC5744PSoCState {
@@ -81,6 +96,10 @@ struct MPC5744PSoCState {
 
     MPC5744PLinFlexDState linflexd[MPC5744P_NUM_LINFLEXD];
     MPC5744PSWTState swt;
+    MPC5744PINTCState intc;
+    MPC5744PPITState pit;
+    MPC5744PFlexCANState flexcan[MPC5744P_NUM_FLEXCAN];
+    MPC5744PADCState adc1;
     MPC5744PSSCMState sscm;
     E200TestDevState testdev;
 };

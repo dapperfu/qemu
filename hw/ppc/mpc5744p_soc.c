@@ -105,7 +105,6 @@ static const MPC5744PSlot mpc5744p_unimplemented[] = {
     { "pcm",        0xFC028000, 16 * KiB },
     { "pflash",     0xFC030000, 16 * KiB },
     { "xbic_1",     0xFC034000, 16 * KiB },
-    { "intc_0",     0xFC040000, 16 * KiB },
     { "stm_0",      0xFC068000, 16 * KiB },
     { "eim",        0xFC07C000, 16 * KiB },
     { "dma_0",      0xFC0A0000, 16 * KiB },
@@ -115,20 +114,15 @@ static const MPC5744PSlot mpc5744p_unimplemented[] = {
     { "gcr",        0xFFC0C000, 8 },            /* GCR, RCCU_STAT */
     { "ctu_1",      0xFFC14000, 16 * KiB },
     { "etimer_1",   0xFFC24000, 16 * KiB },
-    { "adc_1",      0xFFE04000, 16 * KiB },
     { "adc_3",      0xFFE0C000, 16 * KiB },
     { "flexray_0",  0xFFE50000, 16 * KiB },
     { "srx_0",      0xFFE5C000, 16 * KiB },
     { "dspi_0",     0xFFE70000, 16 * KiB },
     { "dspi_1",     0xFFE74000, 16 * KiB },
-    { "can_0",      0xFFEC0000, 16 * KiB },
-    { "can_1",      0xFFEC4000, 16 * KiB },
-    { "can_2",      0xFFEC8000, 16 * KiB },
     { "stcu2",      0xFFF44000, 16 * KiB },
     { "memu",       0xFFF50000, 16 * KiB },
     { "crc_0",      0xFFF64000, 16 * KiB },
     { "dmamux_0",   0xFFF6C000, 16 * KiB },
-    { "pit_0",      0xFFF84000, 16 * KiB },
     { "wkpu",       0xFFF98000, 16 * KiB },
     { "mc_pcu",     0xFFFA0000, 16 * KiB },     /* with PMC at +0x400 */
     { "mc_rgm",     0xFFFA8000, 16 * KiB },
@@ -140,6 +134,12 @@ static const MPC5744PSlot mpc5744p_unimplemented[] = {
     { "c55fmc",     0xFFFE0000, 16 * KiB },
     { "bam",        MPC5744P_BAM_BASE, 16 * KiB },
 };
+
+/* The INTC input of a peripheral vector (vectors 0-31 are software) */
+static qemu_irq mpc5744p_intc_in(MPC5744PSoCState *s, int vector)
+{
+    return qdev_get_gpio_in(DEVICE(&s->intc), vector - MPC5744P_INTC_NUM_SW);
+}
 
 static uint32_t mpc5744p_ldl(hwaddr addr)
 {
@@ -283,6 +283,15 @@ static void mpc5744p_soc_init(Object *obj)
     }
     object_initialize_child(obj, "swt_0", &s->swt, TYPE_MPC5744P_SWT);
     object_initialize_child(obj, "sscm", &s->sscm, TYPE_MPC5744P_SSCM);
+    object_initialize_child(obj, "intc_0", &s->intc, TYPE_MPC5744P_INTC);
+    object_initialize_child(obj, "pit_0", &s->pit, TYPE_MPC5744P_PIT);
+    for (i = 0; i < MPC5744P_NUM_FLEXCAN; i++) {
+        g_autofree char *name = g_strdup_printf("can_%d", i);
+
+        object_initialize_child(obj, name, &s->flexcan[i],
+                                TYPE_MPC5744P_FLEXCAN);
+    }
+    object_initialize_child(obj, "adc_1", &s->adc1, TYPE_MPC5744P_ADC);
 }
 
 static bool mpc5744p_soc_init_rom(MPC5744PSoCState *s, MemoryRegion *mr,
@@ -324,10 +333,6 @@ static void mpc5744p_soc_realize(DeviceState *dev, Error **errp)
     if (s->cpu->env.mmu_model == POWERPC_MMU_BOOKE206) {
         /* e200z4RM 2.4.8: time base, decrementer, FIT, watchdog */
         ppc_booke_timers_init(s->cpu, MPC5744P_TB_HZ, PPC_TIMER_E500);
-    }
-    if (s->cpu->env.insns_flags2 & PPC2_VLE_ONLY) {
-        warn_report("mpc5744p: %s executes VLE code only, and VLE decoding "
-                    "is not implemented yet (plan Q3)", s->cpu_type);
     }
 
     /* Memories */
@@ -381,6 +386,44 @@ static void mpc5744p_soc_realize(DeviceState *dev, Error **errp)
         return;
     }
     sysbus_mmio_map(SYS_BUS_DEVICE(&s->sscm), 0, MPC5744P_SSCM_BASE);
+
+    /* INTC: its request goes to the core's external interrupt input */
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->intc), errp)) {
+        return;
+    }
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->intc), 0, MPC5744P_INTC_BASE);
+    sysbus_connect_irq(SYS_BUS_DEVICE(&s->intc), 0,
+                       qdev_get_gpio_in(DEVICE(s->cpu), PPCE500_INPUT_INT));
+
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->pit), errp)) {
+        return;
+    }
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->pit), 0, MPC5744P_PIT0_BASE);
+    for (i = 0; i < MPC5744P_PIT_NUM_CHANNELS; i++) {
+        sysbus_connect_irq(SYS_BUS_DEVICE(&s->pit), i,
+                           mpc5744p_intc_in(s, MPC5744P_IRQ_PIT0_CH0 + i));
+    }
+
+    for (i = 0; i < MPC5744P_NUM_FLEXCAN; i++) {
+        SysBusDevice *can = SYS_BUS_DEVICE(&s->flexcan[i]);
+        int j;
+
+        if (!sysbus_realize(can, errp)) {
+            return;
+        }
+        sysbus_mmio_map(can, 0,
+                        MPC5744P_CAN0_BASE + i * MPC5744P_CAN_STRIDE);
+        for (j = 0; j < MPC5744P_FLEXCAN_NUM_IRQS; j++) {
+            sysbus_connect_irq(can, j,
+                mpc5744p_intc_in(s, MPC5744P_IRQ_CAN0 +
+                                    i * MPC5744P_IRQ_CAN_STRIDE + j));
+        }
+    }
+
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->adc1), errp)) {
+        return;
+    }
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->adc1), 0, MPC5744P_ADC1_BASE);
 
     if (s->test_device) {
         /* Created here: an unrealized child would fail qdev's checks */
