@@ -78,3 +78,7 @@ config AVR_TIMER16
 
 config HEX_QTIMER
     bool
+
+config MPC5744P_PIT
+    bool
+    select PTIMER
