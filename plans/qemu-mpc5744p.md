@@ -1403,13 +1403,13 @@ own base.
 | Q0 Plan and fork branch | done (2026-12-03): plan, branch, `README.e200`, debug and release builds, stock tests pass |
 | Q1 CPU models, Book E | done (2026-12-03): three e200 models, `e200-test`, `tests/e200` passes on z446n3 and z760n3 (debug and release builds); stock ppc tests unchanged from the Q0 baseline |
 | Q2 SoC skeleton, boot | done (2026-12-03): `mpc5744p-soc`, `devkit-mpc5744p`, SSCM boot search, LINFlexD UART, SWT_0, test device; Book E boot image passes on z446n3 and z760n3; three new qtests |
-| Q3 VLE | not started |
+| Q3 VLE | in progress (2026-12-04): hand-written decoder `target/ppc/translate/vle-impl.c.inc` for VLE-only cores (`HFLAGS_VLE`), enough to run a FreeRTOS firmware built by GCC 4.9 and by clang on `e200z4251n3`; see "Q3, Q7, Q8, Q9 as built so far" |
 | Q4 e200z4251n3 core | not started |
 | Q5 EFPU2 and SPE 1.1 engine | not started |
 | Q6 Clocks, modes, platform | not started |
-| Q7 Interrupts, timers, GPIO | not started |
-| Q8 Communication, DMA | not started |
-| Q9 Analog, motor control | not started |
+| Q7 Interrupts, timers, GPIO | in progress (2026-12-04): INTC_0 in software vector mode and PIT_0; SIUL2, STM, eTimer not started |
+| Q8 Communication, DMA | in progress (2026-12-04): FlexCAN_0-2 message buffers on a `can-bus` (`-M devkit-mpc5744p,canbus0=<id>`); Rx FIFO, DSPI, DMA not started |
+| Q9 Analog, motor control | in progress (2026-12-04): ADC_1 register stub with settable inputs; the rest not started |
 | Q10 Safety, flash | not started |
 | Q11 SPE2, e200z760n3 | not started |
 | Q14 Ethernet, FlexRay, SENT, Zipwire | not started |
@@ -1419,6 +1419,41 @@ own base.
 | S4 Feature round trips | not started |
 | S5 Ethernet, FlexRay, SENT, Zipwire round trips | not started |
 | Q12 Tooling, LLVM integration | not started |
+
+### Q3, Q7, Q8, Q9 as built so far (2026-12-04)
+
+Done out of milestone order, to run one firmware end to end: the
+`FreeRTOS_XCP_MPC5744P` example of the DEVKIT-Makefile repository (FreeRTOS
+tick on PIT_0, yield on INTC software interrupt 0, UART on LINFlexD_1, CAN
+and XCP on FlexCAN_0, ADC_1 channel 6).
+
+- VLE: the decoder is a hand-written switch, not the decodetree files D3
+  describes; D3 stays the target. Selected by `HFLAGS_VLE`, which is set for
+  `PPC2_VLE_ONLY` cores only: per-page VLE (MAS2[VLE]) on the MMU cores is
+  not done. Branch targets and the `rfi` family keep address bit 30 in VLE.
+  Opcodes 4 and 31 fall through to the Book E decoders without the
+  allow-list of D3. Not done: ESR[VLEMI], `se_dnh`/`e_dnh`, `se_illegal` as
+  a debug event, the disassembler, a `tests/e200` VLE image.
+- `hw/intc/mpc5744p_intc.c`: software vector mode only.
+- `hw/timer/mpc5744p_pit.c`: clocked by a fixed `clock-frequency` property
+  (40 MHz) until MC_CGM exists (Q6).
+- `hw/net/can/mpc5744p_flexcan.c`: written new, because
+  `hw/net/can/flexcan.c` is tied to the i.MX clock controller and has one
+  interrupt output. No Rx FIFO, no bit timing, no error states.
+- `hw/adc/mpc5744p_adc.c`: registers keep their values, `ADC_CDRn` reads the
+  QOM property `input[n]`.
+- MC_ME, MC_CGM, PLLDIG and SIUL2 are still unimplemented devices: the
+  firmware's mode transition loop ends because `MC_ME_GS` reads 0.
+- Test, in a user namespace with a `vcan` interface and
+  `can-host-socketcan`: UART counter lines, CAN frames 0x100 at 1 Hz and
+  0x101 at 10 Hz, the ADC frame following `input[6]`, XCP CONNECT and
+  SHORT_UPLOAD on 0x7E0/0x7E1. Passes for the GCC 4.9 and the clang builds
+  of the firmware (release build of QEMU). No qtests for the new devices
+  yet.
+- `check-qtest-ppc` (release): all pass except `mpc5744p-linflexd-test`
+  `/receive`, which fails in some runs and passes in others (line 302
+  expects the interrupt low right after DRF is cleared, while the next
+  byte may already have arrived); LINFlexD is unchanged by this work.
 
 ### Q0 baseline (2026-12-03, base fbb87b0d35)
 
