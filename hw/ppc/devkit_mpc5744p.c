@@ -60,6 +60,7 @@ typedef struct DevkitMPC5744PMachineState {
     MPC5744PSoCState soc;
     bool test_device;
     bool boot_tlb_map;
+    CanBusState *canbus[MPC5744P_NUM_FLEXCAN];
 } DevkitMPC5744PMachineState;
 
 DECLARE_INSTANCE_CHECKER(DevkitMPC5744PMachineState, DEVKIT_MPC5744P_MACHINE,
@@ -104,6 +105,7 @@ static void devkit_mpc5744p_init(MachineState *machine)
 {
     DevkitMPC5744PMachineState *dms = DEVKIT_MPC5744P_MACHINE(machine);
     DeviceState *soc;
+    int i;
 
     if (kvm_enabled()) {
         error_report("machine %s does not support the KVM accelerator",
@@ -122,6 +124,10 @@ static void devkit_mpc5744p_init(MachineState *machine)
                       serial_hd(0));
     qdev_prop_set_chr(DEVICE(&dms->soc.linflexd[0]), "chardev",
                       serial_hd(1));
+    for (i = 0; i < MPC5744P_NUM_FLEXCAN; i++) {
+        object_property_set_link(OBJECT(&dms->soc.flexcan[i]), "canbus",
+                                 OBJECT(dms->canbus[i]), &error_fatal);
+    }
     sysbus_realize(SYS_BUS_DEVICE(soc), &error_fatal);
 
     devkit_load_pflash(dms);
@@ -164,7 +170,18 @@ static void devkit_set_boot_tlb_map(Object *obj, bool value, Error **errp)
 
 static void devkit_mpc5744p_instance_init(Object *obj)
 {
-    DEVKIT_MPC5744P_MACHINE(obj)->boot_tlb_map = true;
+    DevkitMPC5744PMachineState *dms = DEVKIT_MPC5744P_MACHINE(obj);
+    int i;
+
+    dms->boot_tlb_map = true;
+    /* canbus0 is FlexCAN_0, on the board's transceiver: -object can-bus */
+    for (i = 0; i < MPC5744P_NUM_FLEXCAN; i++) {
+        g_autofree char *name = g_strdup_printf("canbus%d", i);
+
+        object_property_add_link(obj, name, TYPE_CAN_BUS,
+                                 (Object **)&dms->canbus[i],
+                                 object_property_allow_set_link, 0);
+    }
 }
 
 static void devkit_mpc5744p_class_init(ObjectClass *oc, const void *data)

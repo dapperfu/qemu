@@ -160,6 +160,10 @@ config MPC5744P_SOC
     select MPC5744P_LINFLEXD
     select MPC5744P_SWT
     select MPC5744P_SSCM
+    select MPC5744P_INTC
+    select MPC5744P_PIT
+    select MPC5744P_FLEXCAN
+    select MPC5744P_ADC
     select E200_TESTDEV
     select UNIMP
 
