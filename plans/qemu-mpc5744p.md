@@ -1448,9 +1448,12 @@ and XCP on FlexCAN_0, ADC_1 channel 6).
   `can-host-socketcan`: UART counter lines, CAN frames 0x100 at 1 Hz and
   0x101 at 10 Hz, the ADC frame following `input[6]`, XCP CONNECT and
   SHORT_UPLOAD on 0x7E0/0x7E1. Passes for the GCC 4.9 and the clang builds
-  of the firmware (release build of QEMU). No qtests for the new devices
-  yet.
-- `check-qtest-ppc` (release): all pass except `mpc5744p-linflexd-test`
+  of the firmware (release build of QEMU).
+- qtests: `mpc5744p-intc-test` (7), `mpc5744p-pit-test` (6),
+  `mpc5744p-flexcan-test` (8, CAN_0 and CAN_1 on one `can-bus`) and
+  `mpc5744p-adc-test` (2). Writing them showed the FlexCAN global receive
+  masks reset to 0 in the model; they now reset to all ones.
+- `check-qtest-ppc` (release): 22 OK with the four new tests, except `mpc5744p-linflexd-test`
   `/receive`, which fails in some runs and passes in others (line 302
   expects the interrupt low right after DRF is cleared, while the next
   byte may already have arrived); LINFlexD is unchanged by this work.
