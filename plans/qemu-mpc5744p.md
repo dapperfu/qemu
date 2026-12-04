@@ -1453,10 +1453,11 @@ and XCP on FlexCAN_0, ADC_1 channel 6).
   `mpc5744p-flexcan-test` (8, CAN_0 and CAN_1 on one `can-bus`) and
   `mpc5744p-adc-test` (2). Writing them showed the FlexCAN global receive
   masks reset to 0 in the model; they now reset to all ones.
-- `check-qtest-ppc` (release): 22 OK with the four new tests, except `mpc5744p-linflexd-test`
-  `/receive`, which fails in some runs and passes in others (line 302
-  expects the interrupt low right after DRF is cleared, while the next
-  byte may already have arrived); LINFlexD is unchanged by this work.
+- `mpc5744p-linflexd-test` `/receive` failed in some runs: it expected the
+  receive interrupt low right after DRF was cleared, while the byte that
+  was waiting could already have arrived. That check is gone (the end of
+  the test makes it with no byte waiting); 40 runs in a row pass.
+- `check-qtest-ppc` (release): 23 OK, 2 skipped as in the Q0 baseline.
 
 ### Q0 baseline (2026-12-03, base fbb87b0d35)
 
