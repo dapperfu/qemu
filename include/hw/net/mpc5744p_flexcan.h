@@ -1,0 +1,44 @@
+/*
+ * MPC5744P FlexCAN
+ *
+ * e200 fork only; not for upstream (docs/devel/code-provenance.rst).
+ * Plan: plans/qemu-mpc5744p.md, Q8. Reference: MPC5744PRM Rev. 6
+ * chapter 37.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#ifndef HW_NET_MPC5744P_FLEXCAN_H
+#define HW_NET_MPC5744P_FLEXCAN_H
+
+#include "hw/core/sysbus.h"
+#include "net/can_emu.h"
+#include "qom/object.h"
+
+#define TYPE_MPC5744P_FLEXCAN "mpc5744p-flexcan"
+OBJECT_DECLARE_SIMPLE_TYPE(MPC5744PFlexCANState, MPC5744P_FLEXCAN)
+
+#define MPC5744P_FLEXCAN_MMIO_SIZE  0x4000
+#define MPC5744P_FLEXCAN_NUM_MB     64
+#define MPC5744P_FLEXCAN_NUM_REGS   (0x980 / 4)
+
+/*
+ * Interrupt outputs, in the order of the INTC vectors of one module
+ * (MPC5744PRM Table 7-22): error, bus off and warnings, then the message
+ * buffer groups 0-3, 4-7, 8-11, 12-15, 16-31, 32-39, 40-47, 48-55, 56-63.
+ */
+#define MPC5744P_FLEXCAN_NUM_IRQS   11
+
+struct MPC5744PFlexCANState {
+    SysBusDevice parent_obj;
+
+    MemoryRegion mmio;
+    qemu_irq irq[MPC5744P_FLEXCAN_NUM_IRQS];
+    CanBusState *canbus;
+    CanBusClientState bus_client;
+
+    /* Registers as 32-bit words, indexed by offset / 4 */
+    uint32_t regs[MPC5744P_FLEXCAN_NUM_REGS];
+};
+
+#endif
