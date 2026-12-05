@@ -20,6 +20,13 @@ only been checked against the manuals, by an AI agent reading them (see
 So the most useful contributions are not patches. They are the things
 one person with one board cannot do.
 
+## Where to send it
+
+Open an issue at https://github.com/dapperfu/qemu/issues. That is the
+only channel. Do not use the QEMU mailing lists or the upstream GitLab
+tracker for anything about this fork: the people there do not maintain
+it and cannot help with it.
+
 ## Run your existing code on it
 
 This is the biggest help you can give.
