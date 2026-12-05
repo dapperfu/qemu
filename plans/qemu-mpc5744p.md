@@ -1523,11 +1523,18 @@ the buses keep their own host interfaces there.
   loop (it waits for itself); the bridge asks the main loop to stop.
 - qtest `devkit-mpc5744p-sil-test` (5). `check-qtest-ppc` (release): 26
   OK, 2 skipped as in the Q0 baseline.
+- `tests/e200` `check-sil`: `devkit_sil.elf` (the red LED follows SW1,
+  the green one the potentiometer, SW2 ends it; polled) with
+  `sil_harness.py` on z446n3 and z760n3 under `-icount shift=4`, twice
+  each. The two traces of the bridge are the same to the nanosecond.
+  The last step is left out of them: the test device's exit is taken by
+  the main loop some time after the write, so the run ends at a
+  different point each time. Not yet a VLE image on e200z4251n3, and no
+  pad interrupt: `devkit_crt0.S` has no handlers.
 - Not done: `uart_rx`/`uart_tx` and `can_rx`/`can_tx` (use `-serial` and
   `canbusN`), `pwm_edge`, `interrupt`, `watchdog_reset` (a watchdog reset
-  shows as `reset`, without its cause); a firmware image driven through
-  the bridge in `tests/e200`; a Python client library; trace capture and
-  replay; migration of the bridge. The 3.3 V default of `adc-vref-mv` is
+  shows as `reset`, without its cause); a Python client library; trace
+  replay from a file; migration of the bridge. The 3.3 V default of `adc-vref-mv` is
   an assumption until the schematic is in `reference/`.
 
 Still different from the board:
