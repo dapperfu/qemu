@@ -38,6 +38,13 @@ struct MPC5744PLinFlexDState {
     CharFrontend chr;
     qemu_irq irq[MPC5744P_LINFLEXD_NUM_IRQS];
     const char *name;   /* QOM child name, for traces and logs */
+    QEMUTimer *rx_timer;        /* paces LIN reception */
+    QEMUTimer *tx_timer;        /* the end of a LIN transmission */
+    QEMUTimer *timeout_timer;   /* LIN header and response timeout */
+
+    /* Properties */
+    uint32_t clock_hz;
+    bool echo;
 
     uint32_t lincr1;
     uint32_t linier;
@@ -55,6 +62,7 @@ struct MPC5744PLinFlexDState {
     uint32_t bidr;
     uint8_t bdr[8];     /* DATA0..DATA7 */
     uint32_t ifer;
+    uint32_t ifmi;
     uint32_t ifmr;
     uint32_t ifcr[MPC5744P_LINFLEXD_NUM_FILTERS];
     uint32_t gcr;
@@ -65,6 +73,12 @@ struct MPC5744PLinFlexDState {
     /* UART buffer-mode receiver: bytes of the frame being received */
     uint8_t rx_frame[4];
     uint32_t rx_count;
+
+    /* LIN: the receiver state (a LINSR[LINS] value) and the data so far */
+    uint32_t lin_state;
+    uint8_t lin_data[8];
+    bool lin_tx;        /* sending the response; lin_state is LINS_DATA */
+    int64_t rx_next;    /* when the next byte may be taken */
 };
 
 #endif

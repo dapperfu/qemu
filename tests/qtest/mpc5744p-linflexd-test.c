@@ -1,5 +1,5 @@
 /*
- * qtest for the MPC5744P LINFlexD in UART buffer mode
+ * qtest for the MPC5744P LINFlexD in UART buffer mode and LIN mode
  *
  * e200 fork only (github.com/dapperfu/qemu, branch e200-vle-mpc5744p).
  * Written with AI assistance; under docs/devel/code-provenance.rst it must
@@ -370,6 +370,313 @@ static void test_init_clears_flags(void)
     qtest_quit(qts);
 }
 
+/*
+ * LIN mode (MPC5744PRM 52.3.2 and 52.3.3). A frame is on the chardev what
+ * a UART on the bus would see: 0x00 for the break, 0x55, the protected
+ * identifier, the data and the checksum. The values are those of the NXP
+ * LIN examples for the board: "Hello   " to identifier 0x35 and
+ * "World   " from identifier 0x15, with the enhanced checksum.
+ */
+#define LINCR1_MME      0x00000010
+#define LINCR1_BF       0x00000080
+#define LINCR1_MBL13    0x00000300
+#define LINIER_HRIE     0x00000001
+#define LINSR_HRF       0x00000001
+#define LINSR_DTF       0x00000002
+#define LINSR_DRF       0x00000004
+#define LINSR_RMB       0x00000200
+#define LINESR_BOF      0x00000080
+#define LINESR_IDPEF    0x00000200
+#define LINESR_CEF      0x00001000
+#define LINESR_BEF      0x00002000
+#define LINESR_OCF      0x00004000
+#define LINCR2_HTRQ     0x00000100
+#define LINCR2_DTRQ     0x00000400
+#define LINCR2_DDRQ     0x00000800
+#define BIDR_TX8        0x00001E00  /* DFL = 7, DIR = 1, enhanced checksum */
+#define BIDR_RX8        0x00001C00  /* DFL = 7, DIR = 0, enhanced checksum */
+
+#define SWT0_CR         0xFC050000
+#define SWT0_SR         0xFC050010
+
+#define PID_35          0xF5
+#define PID_15          0x55
+#define PID_22          0xE2
+#define PID_23          0xA3
+#define HELLO_L         0x6C6C6548  /* "Hell" */
+#define HELLO_M         0x2020206F  /* "o   " */
+#define WORLD_L         0x6C726F57  /* "Worl" */
+#define WORLD_M         0x20202064  /* "d   " */
+
+static const uint8_t hello_35[] = { 'H', 'e', 'l', 'l', 'o', ' ', ' ', ' ',
+                                    0xB3 };
+static const uint8_t world_15[] = { 'W', 'o', 'r', 'l', 'd', ' ', ' ', ' ',
+                                    0x40 };
+
+/* The LIN examples' initLINFlexD_0: 10417 baud from 80 MHz */
+static void lin_init(QTestState *qts, uint32_t lincr1)
+{
+    wr(qts, LINCR1, lincr1 | LINCR1_INIT);
+    wr(qts, LINIBRR, 480);
+    wr(qts, LINFBRR, 0);
+    wr(qts, LINCR1, lincr1);
+    g_assert_cmpuint(LINSR_LINS(rd(qts, LINSR)), ==, 2);
+}
+
+static QTestState *start_lin(int *sock_fd, bool echo)
+{
+    g_autofree char *img = g_strdup_printf(MACHINE_ARGS, boot_image);
+    g_autofree char *args =
+        g_strdup_printf("%s -global mpc5744p-linflexd.echo=%s", img,
+                        echo ? "on" : "off");
+    QTestState *qts;
+
+    qts = qtest_init_with_serial(args, sock_fd);
+    /*
+     * These tests step the clock past the SWT_0 timeout: unlock the
+     * watchdog and stop it, as the startup code of an image does.
+     */
+    qtest_writel(qts, SWT0_SR, 0xC520);
+    qtest_writel(qts, SWT0_SR, 0xD928);
+    qtest_writel(qts, SWT0_CR, 0xFF00010A);
+    return qts;
+}
+
+static void lin_expect(int sock_fd, const uint8_t *bytes, int len)
+{
+    uint8_t buf[16];
+    int n = 0;
+
+    g_assert_cmpint(len, <=, sizeof(buf));
+    while (n < len) {
+        int r = recv(sock_fd, buf + n, len - n, 0);
+
+        g_assert_cmpint(r, >, 0);
+        n += r;
+    }
+    g_assert_cmpmem(buf, len, bytes, len);
+}
+
+/* Received bytes come in at one each character time, 960 us here */
+static bool lin_run(QTestState *qts, uint32_t reg, uint32_t flag, int ms)
+{
+    while (ms-- > 0) {
+        if (rd(qts, reg) & flag) {
+            return true;
+        }
+        g_usleep(1000);
+        qtest_clock_step(qts, 1000000);
+    }
+    return rd(qts, reg) & flag;
+}
+
+static void lin_send(int sock_fd, const uint8_t *bytes, int len)
+{
+    g_assert_cmpint(send(sock_fd, bytes, len, 0), ==, len);
+}
+
+static void lin_send_header(int sock_fd, uint8_t pid)
+{
+    const uint8_t hdr[] = { 0x00, 0x55, pid };
+
+    lin_send(sock_fd, hdr, sizeof(hdr));
+}
+
+static void test_lin_master(void)
+{
+    static const uint8_t hdr_35[] = { 0x00, 0x55, PID_35 };
+    static const uint8_t hdr_15[] = { 0x00, 0x55, PID_15 };
+    uint8_t bad[sizeof(world_15)];
+    int sock_fd;
+    QTestState *qts = start_lin(&sock_fd, true);
+
+    lin_init(qts, LINCR1_MME | LINCR1_MBL13);
+
+    /* The master sends the header and the response */
+    wr(qts, BDRM, HELLO_M);
+    wr(qts, BDRL, HELLO_L);
+    wr(qts, BIDR, BIDR_TX8 | 0x35);
+    wr(qts, LINCR2, rd(qts, LINCR2) | LINCR2_HTRQ);
+    lin_expect(sock_fd, hdr_35, sizeof(hdr_35));
+    lin_expect(sock_fd, hello_35, sizeof(hello_35));
+    /* DTF comes when the frame has had the time to go out, 124 bits */
+    g_assert_cmphex(rd(qts, LINSR) & 0xf207, ==, 0x8000);
+    g_assert_cmphex(rd(qts, LINCR2) & 0x1f00, ==, LINCR2_HTRQ | LINCR2_DTRQ);
+    qtest_clock_step(qts, 123 * 96000);
+    g_assert_cmphex(rd(qts, LINSR) & 0xf207, ==, 0x8000);
+    qtest_clock_step(qts, 96000);
+    g_assert_cmphex(rd(qts, LINSR) & 0xf207, ==, 0x2000 | LINSR_DTF);
+    g_assert_cmphex(rd(qts, LINESR), ==, 0);
+    g_assert_cmphex(rd(qts, LINCR2), ==, 0x00006000);
+    g_assert_cmphex(rd(qts, LINCFR), ==, 0xB3);
+    wr(qts, LINSR, LINSR_DTF);
+
+    /* The master sends the header, a slave the response */
+    wr(qts, BIDR, BIDR_RX8 | 0x15);
+    wr(qts, LINCR2, rd(qts, LINCR2) | LINCR2_HTRQ);
+    lin_expect(sock_fd, hdr_15, sizeof(hdr_15));
+    g_assert_cmpuint(LINSR_LINS(rd(qts, LINSR)), ==, 7);
+    lin_send(sock_fd, world_15, sizeof(world_15));
+    g_assert_true(lin_run(qts, LINSR, LINSR_DRF, 50));
+    g_assert_cmphex(rd(qts, LINSR) & 0xf207, ==,
+                    0x2000 | LINSR_DRF | LINSR_RMB);
+    g_assert_cmphex(rd(qts, BDRL), ==, WORLD_L);
+    g_assert_cmphex(rd(qts, BDRM), ==, WORLD_M);
+    g_assert_cmphex(rd(qts, LINESR), ==, 0);
+    wr(qts, LINSR, LINSR_DRF | LINSR_RMB);
+
+    /* A response with a wrong checksum */
+    memcpy(bad, world_15, sizeof(bad));
+    bad[8] ^= 1;
+    wr(qts, LINCR2, rd(qts, LINCR2) | LINCR2_HTRQ);
+    lin_expect(sock_fd, hdr_15, sizeof(hdr_15));
+    lin_send(sock_fd, bad, sizeof(bad));
+    g_assert_true(lin_run(qts, LINESR, LINESR_CEF, 50));
+    g_assert_cmphex(rd(qts, LINSR) & 0xf207, ==, 0x2000);
+    wr(qts, LINESR, LINESR_CEF);
+
+    /* No response: the timeout ends the frame (LINTCSR[IOT] = 1) */
+    wr(qts, LINCR2, rd(qts, LINCR2) | LINCR2_HTRQ);
+    lin_expect(sock_fd, hdr_15, sizeof(hdr_15));
+    g_assert_cmpuint(LINSR_LINS(rd(qts, LINSR)), ==, 7);
+    qtest_clock_step(qts, 30 * 1000000);
+    g_assert_cmphex(rd(qts, LINESR), ==, LINESR_OCF);
+    g_assert_cmpuint(LINSR_LINS(rd(qts, LINSR)), ==, 2);
+
+    close(sock_fd);
+    qtest_quit(qts);
+}
+
+static void test_lin_slave(void)
+{
+    int sock_fd;
+    QTestState *qts = start_lin(&sock_fd, true);
+
+    qtest_irq_intercept_out_named(qts, "/machine/soc/linflexd_1",
+                                  "sysbus-irq");
+    lin_init(qts, LINCR1_BF | LINCR1_MBL13);
+    wr(qts, LINIER, LINIER_HRIE);
+
+    /* A frame for this node: software sets the length after the header */
+    lin_send_header(sock_fd, PID_35);
+    g_assert_true(lin_run(qts, LINSR, LINSR_HRF, 50));
+    g_assert_true(qtest_get_irq(qts, IRQ_RX));
+    g_assert_cmphex(rd(qts, BIDR) & 0x3f, ==, 0x35);
+    g_assert_cmphex(rd(qts, IFMI), ==, 0);
+    wr(qts, LINSR, LINSR_HRF);
+    g_assert_false(qtest_get_irq(qts, IRQ_RX));
+    wr(qts, BIDR, BIDR_RX8 | 0x35);
+    lin_send(sock_fd, hello_35, sizeof(hello_35));
+    g_assert_true(lin_run(qts, LINSR, LINSR_DRF, 50));
+    g_assert_cmphex(rd(qts, BDRL), ==, HELLO_L);
+    g_assert_cmphex(rd(qts, BDRM), ==, HELLO_M);
+    g_assert_cmphex(rd(qts, LINESR), ==, 0);
+    wr(qts, LINSR, LINSR_DRF | LINSR_RMB);
+
+    /* A frame this node answers; DTRQ needs HRF */
+    wr(qts, LINCR2, rd(qts, LINCR2) | LINCR2_DTRQ);
+    g_assert_cmphex(rd(qts, LINSR) & LINSR_DTF, ==, 0);
+    lin_send_header(sock_fd, PID_15);
+    g_assert_true(lin_run(qts, LINSR, LINSR_HRF, 50));
+    g_assert_cmphex(rd(qts, BIDR) & 0x3f, ==, 0x15);
+    wr(qts, BDRL, WORLD_L);
+    wr(qts, BDRM, WORLD_M);
+    wr(qts, BIDR, BIDR_TX8 | 0x15);
+    wr(qts, LINCR2, rd(qts, LINCR2) | LINCR2_DTRQ);
+    lin_expect(sock_fd, world_15, sizeof(world_15));
+    /*
+     * The slave example clears HRF now with a read-modify-write of LINSR;
+     * DTF must not be set yet or that would clear it too.
+     */
+    g_assert_cmphex(rd(qts, LINSR) & 0xf207, ==, 0x8000 | LINSR_HRF);
+    wr(qts, LINSR, rd(qts, LINSR) | LINSR_HRF);
+    g_assert_true(lin_run(qts, LINSR, LINSR_DTF, 20));
+    g_assert_cmphex(rd(qts, LINSR) & 0xf207, ==, 0x2000 | LINSR_DTF);
+    g_assert_cmphex(rd(qts, LINCR2), ==, 0x00006000);
+    wr(qts, LINSR, LINSR_DTF);
+
+    /* A frame for another node, discarded */
+    lin_send_header(sock_fd, PID_22);
+    g_assert_true(lin_run(qts, LINSR, LINSR_HRF, 50));
+    wr(qts, LINCR2, rd(qts, LINCR2) | LINCR2_DDRQ);
+    g_assert_cmphex(rd(qts, LINSR) & 0xf207, ==, 0x2000);
+
+    /* A wrong identifier parity (LINCR2[IOPE] = 1) */
+    lin_send_header(sock_fd, PID_35 ^ 0x80);
+    g_assert_true(lin_run(qts, LINESR, LINESR_IDPEF, 50));
+    g_assert_cmphex(rd(qts, LINSR) & 0xf207, ==, 0x2000);
+    g_assert_false(qtest_get_irq(qts, IRQ_ERR));
+
+    close(sock_fd);
+    qtest_quit(qts);
+}
+
+/* An identifier filter gives the length; no HRF for a receive filter */
+static void test_lin_filter(void)
+{
+    int sock_fd;
+    QTestState *qts = start_lin(&sock_fd, true);
+    uint8_t frame[] = { 0x11, 0x22, 0 };
+
+    wr(qts, LINCR1, LINCR1_MBL13 | LINCR1_INIT);
+    wr(qts, IFCR0 + 4, 0x0400 | 0x22);      /* two bytes, receive */
+    wr(qts, IFER, 0x2);
+    lin_init(qts, LINCR1_MBL13);
+
+    /* No match and BF = 0: the header is dropped */
+    lin_send_header(sock_fd, PID_23);
+    g_assert_false(lin_run(qts, LINSR, LINSR_HRF, 10));
+    g_assert_cmpuint(LINSR_LINS(rd(qts, LINSR)), ==, 2);
+
+    /* 0x33 + PID 0xE2 = 0x115 -> 0x16, inverted 0xE9 */
+    frame[2] = 0xE9;
+    lin_send_header(sock_fd, PID_22);
+    lin_send(sock_fd, frame, sizeof(frame));
+    g_assert_true(lin_run(qts, LINSR, LINSR_DRF, 50));
+    g_assert_cmphex(rd(qts, LINSR) & LINSR_HRF, ==, 0);
+    g_assert_cmphex(rd(qts, IFMI), ==, 2);
+    g_assert_cmphex(rd(qts, BIDR), ==, 0x0400 | 0x22);
+    g_assert_cmphex(rd(qts, BDRL) & 0xffff, ==, 0x2211);
+
+    close(sock_fd);
+    qtest_quit(qts);
+}
+
+/*
+ * With nothing to bring TXD back to RXD the transmitter sees a bit error
+ * on the break and gives up (LINCR2[IOBE] = 1). Loop back mode needs no
+ * transceiver; the master then receives its own frame.
+ */
+static void test_lin_bit_error(void)
+{
+    static const uint8_t brk[] = { 0x00 };
+    static const uint8_t hdr_35[] = { 0x00, 0x55, PID_35 };
+    int sock_fd;
+    QTestState *qts = start_lin(&sock_fd, false);
+
+    lin_init(qts, LINCR1_MME | LINCR1_MBL13);
+    wr(qts, BDRM, HELLO_M);
+    wr(qts, BDRL, HELLO_L);
+    wr(qts, BIDR, BIDR_TX8 | 0x35);
+    wr(qts, LINCR2, rd(qts, LINCR2) | LINCR2_HTRQ);
+    g_assert_cmphex(rd(qts, LINESR), ==, LINESR_BEF);
+    g_assert_cmphex(rd(qts, LINSR) & 0xf207, ==, 0x2000);
+    lin_expect(sock_fd, brk, sizeof(brk));
+    wr(qts, LINESR, LINESR_BEF);
+
+    lin_init(qts, LINCR1_MME | LINCR1_MBL13 | LINCR1_LBKM | LINCR1_BF);
+    wr(qts, LINCR2, rd(qts, LINCR2) | LINCR2_HTRQ);
+    g_assert_cmphex(rd(qts, LINESR), ==, 0);
+    g_assert_true(lin_run(qts, LINSR, LINSR_DTF, 20));
+    g_assert_cmphex(rd(qts, LINSR) & 0xf207, ==,
+                    0x2000 | LINSR_HRF | LINSR_DTF | LINSR_DRF | LINSR_RMB);
+    lin_expect(sock_fd, hdr_35, sizeof(hdr_35));
+    lin_expect(sock_fd, hello_35, sizeof(hello_35));
+
+    close(sock_fd);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     int ret;
@@ -388,6 +695,10 @@ int main(int argc, char **argv)
     qtest_add_func("/mpc5744p-linflexd/loopback", test_loopback);
     qtest_add_func("/mpc5744p-linflexd/init-clears-flags",
                    test_init_clears_flags);
+    qtest_add_func("/mpc5744p-linflexd/lin-master", test_lin_master);
+    qtest_add_func("/mpc5744p-linflexd/lin-slave", test_lin_slave);
+    qtest_add_func("/mpc5744p-linflexd/lin-filter", test_lin_filter);
+    qtest_add_func("/mpc5744p-linflexd/lin-bit-error", test_lin_bit_error);
 
     ret = g_test_run();
     unlink(boot_image);
