@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Build powerpc-vle-qemu.deb with "make deb" and keep it as an artifact.
+#
+# This file belongs to the e200 fork and is not an upstream QEMU file.
+
+name: 'Debian package'
+
+on:
+  push:
+    branches:
+      - e200-vle-mpc5744p
+      - 'eabivle/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deb-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deb:
+    # A fixed release, not ubuntu-latest: dpkg-shlibdeps takes the Depends
+    # line from the libraries of the build host, so the runner decides
+    # which distributions the package installs on.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential dpkg-dev git ninja-build pkg-config \
+            python3 python3-venv \
+            libfdt-dev libglib2.0-dev zlib1g-dev
+
+      - name: Build the package
+        run: >
+          make deb
+          DEB_MAINTAINER="$GITHUB_REPOSITORY_OWNER
+          <$GITHUB_REPOSITORY_OWNER@users.noreply.github.com>"
+
+      - name: Show the package
+        run: |
+          dpkg-deb --info powerpc-vle-qemu.deb
+          dpkg-deb --contents powerpc-vle-qemu.deb
+
+      # Install it the way a user would, so that a wrong Depends line or a
+      # missing firmware file fails here and not on somebody's machine.
+      - name: Install and run the package
+        run: |
+          sudo apt-get install -y ./powerpc-vle-qemu.deb
+          qemu=/opt/nxp/powerpc-vle-qemu/bin/qemu-system-ppc
+          $qemu --version
+          $qemu -machine help | grep devkit-mpc5744p
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: powerpc-vle-qemu-deb
+          path: powerpc-vle-qemu.deb
+          if-no-files-found: error
