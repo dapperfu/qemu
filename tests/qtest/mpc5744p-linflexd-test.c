@@ -396,6 +396,12 @@ static void test_init_clears_flags(void)
 #define BIDR_TX8        0x00001E00  /* DFL = 7, DIR = 1, enhanced checksum */
 #define BIDR_RX8        0x00001C00  /* DFL = 7, DIR = 0, enhanced checksum */
 
+#define INTC_CPR        0xFC040010
+#define INTC_IACKR      0xFC040020
+#define INTC_EOIR       0xFC040030
+#define INTC_PSR(n)     (0xFC040060 + 2 * (n))
+#define INTC_PSR_CPU0   0x8000
+
 #define SWT0_CR         0xFC050000
 #define SWT0_SR         0xFC050010
 
@@ -677,6 +683,47 @@ static void test_lin_bit_error(void)
     qtest_quit(qts);
 }
 
+/* The RXI, TXI and ERR vectors of both instances (MPC5744PRM Table 7-16) */
+static void test_intc_vectors(void)
+{
+    static const struct {
+        uint32_t base;
+        unsigned vector;
+    } inst[] = { { LINFLEXD0, 376 }, { LINFLEXD1, 380 } };
+    QTestState *qts = start();
+    int i;
+
+    qtest_writel(qts, INTC_CPR, 0);
+    for (i = 0; i < ARRAY_SIZE(inst); i++) {
+        uint32_t base = inst[i].base;
+        unsigned rxi = inst[i].vector, txi = rxi + 1, err = rxi + 2;
+
+        qtest_writew(qts, INTC_PSR(rxi), INTC_PSR_CPU0 | 1);
+        qtest_writew(qts, INTC_PSR(txi), INTC_PSR_CPU0 | 2);
+        qtest_writew(qts, INTC_PSR(err), INTC_PSR_CPU0 | 3);
+
+        /* UART loop back, one byte: DTF and DRF, then a second for BOF */
+        qtest_writel(qts, base + LINCR1, LINCR1_LBKM | LINCR1_INIT);
+        qtest_writel(qts, base + UARTCR, UARTCR_UART);
+        qtest_writel(qts, base + UARTCR, UARTCR_8N1_TXRX);
+        qtest_writel(qts, base + LINCR1, LINCR1_LBKM);
+        qtest_writeb(qts, base + BDRL + 3, 0x11);
+        qtest_writeb(qts, base + BDRL + 3, 0x22);
+
+        qtest_writel(qts, base + LINIER, LINIER_DRIE);
+        g_assert_cmphex(qtest_readl(qts, INTC_IACKR) >> 2, ==, rxi);
+        qtest_writel(qts, base + LINIER, LINIER_DTIE);
+        g_assert_cmphex(qtest_readl(qts, INTC_IACKR) >> 2, ==, txi);
+        qtest_writel(qts, base + LINIER, LINIER_BOIE);
+        g_assert_cmphex(qtest_readl(qts, INTC_IACKR) >> 2, ==, err);
+        qtest_writel(qts, base + LINIER, 0);
+        qtest_writel(qts, INTC_EOIR, 0);
+        qtest_writel(qts, INTC_EOIR, 0);
+        qtest_writel(qts, INTC_EOIR, 0);
+    }
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     int ret;
@@ -695,6 +742,7 @@ int main(int argc, char **argv)
     qtest_add_func("/mpc5744p-linflexd/loopback", test_loopback);
     qtest_add_func("/mpc5744p-linflexd/init-clears-flags",
                    test_init_clears_flags);
+    qtest_add_func("/mpc5744p-linflexd/intc-vectors", test_intc_vectors);
     qtest_add_func("/mpc5744p-linflexd/lin-master", test_lin_master);
     qtest_add_func("/mpc5744p-linflexd/lin-slave", test_lin_slave);
     qtest_add_func("/mpc5744p-linflexd/lin-filter", test_lin_filter);

@@ -395,6 +395,17 @@ static void mpc5744p_soc_realize(DeviceState *dev, Error **errp)
     sysbus_connect_irq(SYS_BUS_DEVICE(&s->intc), 0,
                        qdev_get_gpio_in(DEVICE(s->cpu), PPCE500_INPUT_INT));
 
+    /* LINFlexD: RXI, TXI and ERR, four vectors apart (Table 7-16) */
+    for (i = 0; i < MPC5744P_NUM_LINFLEXD; i++) {
+        int j;
+
+        for (j = 0; j < MPC5744P_LINFLEXD_NUM_IRQS; j++) {
+            sysbus_connect_irq(SYS_BUS_DEVICE(&s->linflexd[i]), j,
+                mpc5744p_intc_in(s, MPC5744P_IRQ_LINFLEXD0 +
+                                    i * MPC5744P_IRQ_LINFLEXD_STRIDE + j));
+        }
+    }
+
     if (!sysbus_realize(SYS_BUS_DEVICE(&s->pit), errp)) {
         return;
     }
