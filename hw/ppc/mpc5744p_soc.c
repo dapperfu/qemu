@@ -128,7 +128,6 @@ static const MPC5744PSlot mpc5744p_unimplemented[] = {
     { "mc_rgm",     0xFFFA8000, 16 * KiB },
     { "mc_cgm",     0xFFFB0000, 16 * KiB },     /* with IRCOSC, XOSC, PLLDIG */
     { "mc_me",      0xFFFB8000, 16 * KiB },
-    { "siul2",      0xFFFC0000, 16 * KiB },
     { "sipi_0",     0xFFFD0000, 16 * KiB },
     { "lfast_0",    0xFFFD8000, 16 * KiB },
     { "c55fmc",     0xFFFE0000, 16 * KiB },
@@ -292,6 +291,7 @@ static void mpc5744p_soc_init(Object *obj)
                                 TYPE_MPC5744P_FLEXCAN);
     }
     object_initialize_child(obj, "adc_1", &s->adc1, TYPE_MPC5744P_ADC);
+    object_initialize_child(obj, "siul2", &s->siul2, TYPE_MPC5744P_SIUL2);
 }
 
 static bool mpc5744p_soc_init_rom(MPC5744PSoCState *s, MemoryRegion *mr,
@@ -424,6 +424,16 @@ static void mpc5744p_soc_realize(DeviceState *dev, Error **errp)
         return;
     }
     sysbus_mmio_map(SYS_BUS_DEVICE(&s->adc1), 0, MPC5744P_ADC1_BASE);
+
+    /* SIUL2: one INTC vector for each eight REQ pins (Table 7-16) */
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->siul2), errp)) {
+        return;
+    }
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->siul2), 0, MPC5744P_SIUL2_BASE);
+    for (i = 0; i < MPC5744P_SIUL2_NUM_IRQS; i++) {
+        sysbus_connect_irq(SYS_BUS_DEVICE(&s->siul2), i,
+                           mpc5744p_intc_in(s, MPC5744P_IRQ_SIUL2_EIRQ0 + i));
+    }
 
     if (s->test_device) {
         /* Created here: an unrealized child would fail qdev's checks */
