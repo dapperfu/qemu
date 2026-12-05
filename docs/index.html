@@ -1,0 +1,542 @@
+<!DOCTYPE html>
+<!--
+  Landing page of the e200 / VLE fork of QEMU.
+
+  This file belongs to the e200 fork and is not an upstream QEMU file.
+  It is a static page (GitHub Pages can serve it from docs/); the Sphinx
+  build of the QEMU manual does not use it.
+-->
+<html lang="en" data-bs-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>A free simulator for the MPC5744P | e200 / VLE fork of QEMU</title>
+  <meta name="description"
+        content="A free, open simulator for the NXP MPC5744P and its
+                 DEVKIT board, so that software-in-the-loop and
+                 hardware-in-the-loop testing can be learned on a desktop.">
+  <link rel="stylesheet"
+        href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css">
+  <style>
+    :root {
+      --e200-accent: #ff8a3d;
+      --e200-accent-soft: rgba(255, 138, 61, 0.12);
+    }
+    body {
+      background: #0f1216;
+    }
+    .hero {
+      background:
+        radial-gradient(60rem 30rem at 85% -10%, rgba(255, 138, 61, 0.22),
+                        transparent 60%),
+        linear-gradient(180deg, #171c23 0%, #0f1216 100%);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .eyebrow {
+      color: var(--e200-accent);
+      font-size: 0.8rem;
+      font-weight: 600;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+    }
+    .accent {
+      color: var(--e200-accent);
+    }
+    .btn-accent {
+      --bs-btn-bg: var(--e200-accent);
+      --bs-btn-border-color: var(--e200-accent);
+      --bs-btn-color: #1a1206;
+      --bs-btn-hover-bg: #ffa066;
+      --bs-btn-hover-border-color: #ffa066;
+      --bs-btn-hover-color: #1a1206;
+      font-weight: 600;
+    }
+    .card {
+      background: #171c23;
+      border-color: rgba(255, 255, 255, 0.08);
+    }
+    .card.burning {
+      border-left: 3px solid var(--e200-accent);
+    }
+    .scope {
+      background: var(--e200-accent-soft);
+      border: 1px solid rgba(255, 138, 61, 0.35);
+      border-radius: 0.75rem;
+    }
+    .step-num {
+      width: 2.25rem;
+      height: 2.25rem;
+      border-radius: 50%;
+      background: var(--e200-accent-soft);
+      color: var(--e200-accent);
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex: none;
+    }
+    pre {
+      background: #0a0c0f;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 0.5rem;
+      padding: 1rem;
+      font-size: 0.85rem;
+    }
+    section {
+      padding: 4.5rem 0;
+    }
+    section + section {
+      border-top: 1px solid rgba(255, 255, 255, 0.06);
+    }
+  </style>
+</head>
+<body>
+
+<nav class="navbar navbar-expand-md sticky-top bg-body-tertiary border-bottom">
+  <div class="container">
+    <a class="navbar-brand fw-semibold" href="#top">
+      QEMU <span class="accent">e200 / VLE</span>
+    </a>
+    <button class="navbar-toggler" type="button" data-bs-toggle="collapse"
+            data-bs-target="#nav" aria-controls="nav" aria-expanded="false"
+            aria-label="Toggle navigation">
+      <span class="navbar-toggler-icon"></span>
+    </button>
+    <div class="collapse navbar-collapse" id="nav">
+      <ul class="navbar-nav ms-auto">
+        <li class="nav-item"><a class="nav-link" href="#why">Why</a></li>
+        <li class="nav-item"><a class="nav-link" href="#scope">Scope</a></li>
+        <li class="nav-item"><a class="nav-link" href="#who">Who it is for</a></li>
+        <li class="nav-item"><a class="nav-link" href="#loop">SIL and HIL</a></li>
+        <li class="nav-item"><a class="nav-link" href="#status">Status</a></li>
+        <li class="nav-item"><a class="nav-link" href="#start">Get started</a></li>
+      </ul>
+    </div>
+  </div>
+</nav>
+
+<header class="hero" id="top">
+  <div class="container py-5">
+    <div class="row py-lg-5">
+      <div class="col-lg-9">
+        <p class="eyebrow mb-3">A free simulator for an embedded processor</p>
+        <h1 class="display-4 fw-bold mb-4">
+          The controllers in cars, machines and aircraft should not be
+          something you can only learn <span class="accent">after</span>
+          you are hired.
+        </h1>
+        <p class="lead text-body-secondary mb-4">
+          This fork of QEMU emulates the NXP MPC5744P microcontroller and
+          its DEVKIT-MPC5744P board. Together with a matching fork of LLVM
+          it lets you build real firmware, run it on your desktop, and then
+          run the same tests against a development board that costs about
+          $100.
+        </p>
+        <div class="d-flex flex-wrap gap-2">
+          <a class="btn btn-accent btn-lg" href="#start">Get started</a>
+          <a class="btn btn-outline-light btn-lg"
+             href="https://github.com/dapperfu/qemu/tree/e200-vle-mpc5744p">
+            Source on GitHub
+          </a>
+        </div>
+      </div>
+    </div>
+  </div>
+</header>
+
+<main>
+
+<section id="why">
+  <div class="container">
+    <p class="eyebrow">The burning platform</p>
+    <h2 class="fw-bold mb-3">Embedded skills are locked behind tools you
+      cannot get</h2>
+    <p class="text-body-secondary col-lg-9 mb-5">
+      A web developer can learn the whole trade on a laptop with free
+      tools. Someone who wants to write the software for a brake
+      controller, a motor drive or a flight actuator cannot. The
+      processors are specialised, and the tools that surround them were
+      built to be sold to companies, not to be handed to learners.
+    </p>
+
+    <div class="row g-4">
+      <div class="col-md-6 col-lg-3">
+        <div class="card burning h-100">
+          <div class="card-body">
+            <h3 class="h5">Simulators are sold by the seat</h3>
+            <p class="card-text text-body-secondary">
+              Virtual platforms for automotive microcontrollers exist, but
+              they are commercial products licensed to engineering teams.
+              A student has no way to open one.
+            </p>
+          </div>
+        </div>
+      </div>
+      <div class="col-md-6 col-lg-3">
+        <div class="card burning h-100">
+          <div class="card-body">
+            <h3 class="h5">Test benches cost more than the degree</h3>
+            <p class="card-text text-body-secondary">
+              A hardware-in-the-loop rig is a rack of real-time hardware
+              in a company lab. The process built around it is learned on
+              the job, because there is nowhere else to learn it.
+            </p>
+          </div>
+        </div>
+      </div>
+      <div class="col-md-6 col-lg-3">
+        <div class="card burning h-100">
+          <div class="card-body">
+            <h3 class="h5">Open tools stop at hobby chips</h3>
+            <p class="card-text text-body-secondary">
+              Free emulators cover the popular Arm and RISC-V boards well.
+              The PowerPC e200 cores run a great deal of safety-related
+              automotive software, yet their VLE instruction set is
+              supported by neither upstream QEMU nor upstream LLVM.
+            </p>
+          </div>
+        </div>
+      </div>
+      <div class="col-md-6 col-lg-3">
+        <div class="card burning h-100">
+          <div class="card-body">
+            <h3 class="h5">So experience is the entry ticket</h3>
+            <p class="card-text text-body-secondary">
+              Jobs ask for experience with the target, the toolchain and
+              the SIL/HIL workflow. Without access to any of them, the
+              only way in is to already be in.
+            </p>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <p class="lead mt-5 mb-0 col-lg-9">
+      A simulator that is free and that anyone can download removes the
+      first of those walls, and makes the rest of them a matter of one
+      inexpensive board.
+    </p>
+  </div>
+</section>
+
+<section id="scope">
+  <div class="container">
+    <p class="eyebrow">Scope</p>
+    <h2 class="fw-bold mb-4">One microcontroller, one board</h2>
+    <div class="scope p-4 p-lg-5">
+      <div class="row g-4 align-items-center">
+        <div class="col-lg-7">
+          <p class="lead mb-3">
+            Today the project targets exactly one part and one board: the
+            <strong>NXP MPC5744P</strong> and the
+            <strong>DEVKIT-MPC5744P</strong>.
+          </p>
+          <p class="mb-3">
+            That is deliberate. It is all the hardware the developer has
+            access to, and an emulator that cannot be compared with real
+            silicon is a guess. Every behaviour modelled here is taken
+            from the NXP manuals and then checked against the board.
+            Where the board and a manual disagree, the emulator follows
+            the board.
+          </p>
+          <p class="mb-0 text-body-secondary">
+            Other e200 parts (the rest of the MPC57xx family, MPC56xx,
+            MPC55xx) share cores and peripherals with it, but none of them
+            is modelled or claimed to work until there is a board to check
+            it against.
+          </p>
+        </div>
+        <div class="col-lg-5">
+          <ul class="list-group list-group-flush rounded">
+            <li class="list-group-item d-flex justify-content-between">
+              <span class="text-body-secondary">Microcontroller</span>
+              <span>MPC5744P</span>
+            </li>
+            <li class="list-group-item d-flex justify-content-between">
+              <span class="text-body-secondary">Core</span>
+              <span>e200z4, PowerPC Book E / VLE</span>
+            </li>
+            <li class="list-group-item d-flex justify-content-between">
+              <span class="text-body-secondary">Board</span>
+              <span>DEVKIT-MPC5744P</span>
+            </li>
+            <li class="list-group-item d-flex justify-content-between">
+              <span class="text-body-secondary">QEMU machine</span>
+              <code>devkit-mpc5744p</code>
+            </li>
+            <li class="list-group-item d-flex justify-content-between">
+              <span class="text-body-secondary">Compiler</span>
+              <span>e200 / VLE fork of LLVM</span>
+            </li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="who">
+  <div class="container">
+    <p class="eyebrow">Who it is for</p>
+    <h2 class="fw-bold mb-3">Students who want to break in</h2>
+    <p class="text-body-secondary col-lg-9 mb-5">
+      The project is aimed at people who want to work on embedded control
+      software and have a desktop computer and about $100 for a
+      development board, not a company lab.
+    </p>
+    <div class="row g-4">
+      <div class="col-md-4">
+        <div class="card h-100">
+          <div class="card-body">
+            <h3 class="h5 accent">Automotive</h3>
+            <p class="card-text text-body-secondary">
+              The MPC5744P is a safety microcontroller of the kind found
+              in chassis, braking and powertrain controllers. CAN, LIN,
+              timers and ADCs are the daily vocabulary of the field.
+            </p>
+          </div>
+        </div>
+      </div>
+      <div class="col-md-4">
+        <div class="card h-100">
+          <div class="card-body">
+            <h3 class="h5 accent">Industrial</h3>
+            <p class="card-text text-body-secondary">
+              Motor drives and machine controllers are built from the
+              same pieces: a real-time kernel, a control loop on a timer
+              interrupt and a fieldbus to the outside.
+            </p>
+          </div>
+        </div>
+      </div>
+      <div class="col-md-4">
+        <div class="card h-100">
+          <div class="card-body">
+            <h3 class="h5 accent">Aerospace</h3>
+            <p class="card-text text-body-secondary">
+              The discipline carries over: test the unmodified binary,
+              trace every behaviour to a requirement or a manual, and
+              prove it again on the target.
+            </p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="loop">
+  <div class="container">
+    <p class="eyebrow">SIL and HIL on your desktop</p>
+    <h2 class="fw-bold mb-3">Learn the process, not just the chip</h2>
+    <p class="text-body-secondary col-lg-9 mb-5">
+      Industry tests controller software in the loop twice: first against
+      a simulated target, then against the real one. With LLVM and QEMU
+      both halves fit on a desk.
+    </p>
+
+    <div class="row g-4">
+      <div class="col-lg-4">
+        <div class="d-flex gap-3">
+          <span class="step-num">1</span>
+          <div>
+            <h3 class="h5">Build</h3>
+            <p class="text-body-secondary mb-0">
+              Compile your firmware with the e200 / VLE fork of LLVM
+              (clang, lld, compiler-rt). The output is the same ELF that
+              would be flashed to the microcontroller.
+            </p>
+          </div>
+        </div>
+      </div>
+      <div class="col-lg-4">
+        <div class="d-flex gap-3">
+          <span class="step-num">2</span>
+          <div>
+            <h3 class="h5">Software in the loop</h3>
+            <p class="text-body-secondary mb-0">
+              Run that unmodified image in QEMU. A test harness on the
+              host talks to it over the emulated serial port and CAN bus,
+              on your workstation or in CI.
+            </p>
+          </div>
+        </div>
+      </div>
+      <div class="col-lg-4">
+        <div class="d-flex gap-3">
+          <span class="step-num">3</span>
+          <div>
+            <h3 class="h5">Hardware in the loop</h3>
+            <p class="text-body-secondary mb-0">
+              Flash the same image to the DEVKIT-MPC5744P and run the
+              same harness and the same tests against it. A test that
+              passes in one and fails in the other has found something
+              worth understanding.
+            </p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="status">
+  <div class="container">
+    <p class="eyebrow">Status</p>
+    <h2 class="fw-bold mb-3">What works today</h2>
+    <p class="text-body-secondary col-lg-9 mb-4">
+      The work is in progress and this list is meant to be honest rather
+      than flattering. A FreeRTOS firmware with a UART console and CAN
+      runs end to end on the emulated board; much of the chip is still
+      missing. The plan of record, with every milestone, is
+      <a href="https://github.com/dapperfu/qemu/blob/e200-vle-mpc5744p/plans/qemu-mpc5744p.md"><code>plans/qemu-mpc5744p.md</code></a>.
+    </p>
+    <div class="table-responsive">
+      <table class="table align-middle">
+        <thead>
+          <tr>
+            <th scope="col">Area</th>
+            <th scope="col">State</th>
+            <th scope="col">Notes</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>e200 CPU models, Book E</td>
+            <td><span class="badge text-bg-success">Working</span></td>
+            <td class="text-body-secondary">Guest test programs pass</td>
+          </tr>
+          <tr>
+            <td>Board and boot</td>
+            <td><span class="badge text-bg-success">Working</span></td>
+            <td class="text-body-secondary">
+              <code>devkit-mpc5744p</code> machine, boot header search,
+              watchdog
+            </td>
+          </tr>
+          <tr>
+            <td>VLE instruction set</td>
+            <td><span class="badge text-bg-warning">In progress</span></td>
+            <td class="text-body-secondary">
+              Enough to run a FreeRTOS firmware built by clang
+            </td>
+          </tr>
+          <tr>
+            <td>LINFlexD (UART)</td>
+            <td><span class="badge text-bg-success">Working</span></td>
+            <td class="text-body-secondary">Serial console on the host</td>
+          </tr>
+          <tr>
+            <td>INTC, PIT</td>
+            <td><span class="badge text-bg-warning">In progress</span></td>
+            <td class="text-body-secondary">
+              Software vector mode; periodic timer for the RTOS tick
+            </td>
+          </tr>
+          <tr>
+            <td>FlexCAN</td>
+            <td><span class="badge text-bg-warning">In progress</span></td>
+            <td class="text-body-secondary">
+              Message buffers on a QEMU CAN bus; no Rx FIFO yet
+            </td>
+          </tr>
+          <tr>
+            <td>ADC</td>
+            <td><span class="badge text-bg-warning">In progress</span></td>
+            <td class="text-body-secondary">
+              Register stub with settable inputs
+            </td>
+          </tr>
+          <tr>
+            <td>Clocks and modes, GPIO, DSPI, DMA, eTimer, FlexPWM, flash,
+              SPE and EFPU2, Ethernet, FlexRay</td>
+            <td><span class="badge text-bg-secondary">Not started</span></td>
+            <td class="text-body-secondary">Planned</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section id="start">
+  <div class="container">
+    <p class="eyebrow">Get started</p>
+    <h2 class="fw-bold mb-4">Build it and boot the board</h2>
+    <div class="row g-4">
+      <div class="col-lg-6">
+        <h3 class="h6 text-body-secondary">Build the emulator (Linux)</h3>
+<pre><code>git clone -b e200-vle-mpc5744p https://github.com/dapperfu/qemu.git
+cd qemu
+mkdir build-e200 &amp;&amp; cd build-e200
+../configure --target-list=ppc-softmmu
+make -j$(nproc)</code></pre>
+      </div>
+      <div class="col-lg-6">
+        <h3 class="h6 text-body-secondary">Run a firmware image</h3>
+<pre><code>./qemu-system-ppc -M devkit-mpc5744p \
+    -display none -monitor none \
+    -serial stdio \
+    -kernel firmware.elf</code></pre>
+      </div>
+    </div>
+    <p class="text-body-secondary mt-3 mb-0">
+      Firmware is built with the
+      <a href="https://github.com/dapperfu/llvm-project">e200 / VLE fork
+      of LLVM</a>. <code>make deb</code> packages the emulator for
+      installation under <code>/opt/nxp</code>, next to that toolchain.
+      See
+      <a href="https://github.com/dapperfu/qemu/blob/e200-vle-mpc5744p/README.e200"><code>README.e200</code></a>
+      for the details.
+    </p>
+  </div>
+</section>
+
+<section id="fine-print">
+  <div class="container">
+    <p class="eyebrow">Read this before you rely on it</p>
+    <div class="row g-4">
+      <div class="col-md-4">
+        <h3 class="h6">It is written by an AI agent</h3>
+        <p class="text-body-secondary small mb-0">
+          The e200 code, tests and commit messages in this fork are
+          produced by an AI agent (Claude) under the direction of a
+          person, and each commit says so.
+        </p>
+      </div>
+      <div class="col-md-4">
+        <h3 class="h6">It is not upstream QEMU</h3>
+        <p class="text-body-secondary small mb-0">
+          QEMU does not accept AI-generated contributions, so this work
+          stays in the fork. It follows upstream QEMU and is not
+          affiliated with the QEMU project or with NXP.
+        </p>
+      </div>
+      <div class="col-md-4">
+        <h3 class="h6">It is a learning and test tool</h3>
+        <p class="text-body-secondary small mb-0">
+          The emulator is not a qualified tool in the sense of ISO 26262
+          and is no substitute for testing on the target.
+        </p>
+      </div>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<footer class="border-top py-4">
+  <div class="container small text-body-secondary d-flex flex-wrap
+              justify-content-between gap-2">
+    <span>e200 / VLE fork of QEMU. QEMU is licensed under the GNU GPL,
+      version 2.</span>
+    <a class="link-secondary"
+       href="https://github.com/dapperfu/qemu/tree/e200-vle-mpc5744p">
+      github.com/dapperfu/qemu
+    </a>
+  </div>
+</footer>
+
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+</body>
+</html>
