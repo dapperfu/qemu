@@ -309,3 +309,6 @@ config MPC5744P_SSCM
 
 config E200_TESTDEV
     bool
+
+config E200_SIL
+    bool
