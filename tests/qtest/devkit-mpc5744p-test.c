@@ -30,7 +30,11 @@
 #define MSCR_OBE    0x02000000
 #define MSCR_IBE    0x00080000
 
-#define ADC1_CDR(n) (0xFFE04000 + 0x100 + 4 * (n))
+#define ADC1_MCR    0xFFE04000
+#define ADC1_NCMR0  (ADC1_MCR + 0x0A4)
+#define ADC1_CDR(n) (ADC1_MCR + 0x100 + 4 * (n))
+#define ADC_MCR_NSTART      0x01000000
+#define ADC_MCR_ADCLKSEL    0x00000100
 #define CDR_VALID   0x00080000
 
 #define PC11        43
@@ -108,12 +112,15 @@ static void test_potentiometer(void)
 {
     QTestState *qts = qtest_init("-M devkit-mpc5744p");
 
-    g_assert_cmphex(qtest_readl(qts, ADC1_CDR(6)), ==, CDR_VALID);
     qtest_qmp_assert_success(qts, "{'execute': 'qom-set', 'arguments': "
                              "{'path': '/machine', "
                              "'property': 'potentiometer', 'value': 2048}}");
+    /* A one-shot conversion of channel 6, out of power down */
+    qtest_writel(qts, ADC1_NCMR0, 1 << 6);
+    qtest_writel(qts, ADC1_MCR, ADC_MCR_ADCLKSEL);
+    qtest_writel(qts, ADC1_MCR, ADC_MCR_ADCLKSEL | ADC_MCR_NSTART);
+    qtest_clock_step(qts, 1000);
     g_assert_cmphex(qtest_readl(qts, ADC1_CDR(6)), ==, CDR_VALID | 2048);
-    g_assert_cmphex(qtest_readl(qts, ADC1_CDR(5)), ==, CDR_VALID);
     qtest_quit(qts);
 }
 

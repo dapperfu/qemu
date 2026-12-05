@@ -424,6 +424,8 @@ static void mpc5744p_soc_realize(DeviceState *dev, Error **errp)
         return;
     }
     sysbus_mmio_map(SYS_BUS_DEVICE(&s->adc1), 0, MPC5744P_ADC1_BASE);
+    sysbus_connect_irq(SYS_BUS_DEVICE(&s->adc1), 0,
+                       mpc5744p_intc_in(s, MPC5744P_IRQ_ADC1_EOC));
 
     /* SIUL2: one INTC vector for each eight REQ pins (Table 7-16) */
     if (!sysbus_realize(SYS_BUS_DEVICE(&s->siul2), errp)) {
