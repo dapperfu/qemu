@@ -1485,7 +1485,7 @@ What the DEVKIT-MPC5744P exposes, and where it is on `devkit-mpc5744p`:
 | Board part | Pins | In QEMU |
 | --- | --- | --- |
 | USB virtual COM port (OpenSDA) | LINFlexD_1, PD9/PD12 | `serial0` |
-| LIN connector | LINFlexD_0, PB2/PB3, through the LIN transceiver | `serial1`: the transceiver only shifts levels, so the chardev is the wire, byte for byte |
+| LIN connector | LINFlexD_0, PB2/PB3, through the LIN transceiver | `serial1`: the chardev is the bus, byte for byte, with the break as a break or 0x00; the transceiver's echo is in the model (`lin-transceiver`) |
 | CAN connector | FlexCAN_0, PB0/PB1, through the CAN transceiver | `canbus0` |
 | RGB LED | PC11 red, PC12 green, PC13 blue, lit when low | LED devices on the SIUL2 pads; `led-red`, `led-green`, `led-blue` (read-only) |
 | SW1, SW2 | PF12, PF13 (REQ30, REQ31), high when pressed | `sw1`, `sw2` (`qom-set`, or `-M devkit-mpc5744p,sw1=on`) |
@@ -1505,11 +1505,22 @@ Still different from the board:
 - **Pin muxing is not enforced.** LINFlexD and FlexCAN are wired to their
   pads whatever MSCR[SSS] and the IMCRs say, so firmware that forgets the
   muxing works here and not on the board.
-- **LIN echo.** On a LIN bus the transceiver returns every transmitted byte
-  on RXD. `serial1` has no such echo; whether the board shows it depends on
-  the transceiver being powered (board documents, Open items).
-- **LIN break.** LINFlexD is modelled in UART mode only (Q8), so a LIN
-  master's break field does not reach `serial1` yet.
+- **LIN.** LINFlexD does master and slave frames of up to eight bytes, and
+  `serial1` carries them as a UART on the bus would see them: a break,
+  0x55, the protected identifier, the data, the checksum. The break is the
+  backend's break where it has one (a host serial port) and a 0x00 byte
+  otherwise. The NXP `LINFlexD_LIN_Master` and `LINFlexD_LIN_Slave`
+  examples talk to each other on two machines whose `serial1` share a
+  socket. LINFlexD_0 hears what it sends, as through the transceiver;
+  `-M devkit-mpc5744p,lin-transceiver=off` is the board on USB power
+  alone, where a LIN master ends its frame on a bit error. Still open:
+  that the transceiver is dead without the 12 V input is from how LIN
+  transceivers are supplied, not from the board's schematic (Open items);
+  HRF and DRF for a master's own frame in loop back mode follow the NXP
+  self test example, not the manual; the response timeout is counted for
+  each byte, not for the frame; frames longer than eight bytes,
+  autosynchronisation and wakeup from Sleep are not modelled.
+- **LINFlexD interrupts** reach the INTC (vectors 376-378 and 380-382).
 - **ADC.** `ADC_1` converts (normal, scan and injected chains, the status
   flags, the ADC_EOC interrupt, calibration that passes at once); the
   `ADC_MPC5744P` example shows the potentiometer on the LED. The length of
