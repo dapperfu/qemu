@@ -1063,7 +1063,8 @@ red LED on, and after `system160mhz()` the modelled system clock is
 - [ ] SIUL2 (F, ch. 16): MSCR/IMCR muxing, GPDO/GPDI/PGPDO/PGPDI/MPGPDO,
       MIDR1/2, external interrupts (EIRQ) to INTC, GPIO lines to the board's
       LEDs and buttons (QOM properties so tests can read the LEDs and press
-      SW1/SW2).
+      SW1/SW2). Built except for the muxing of the other modules' signals,
+      the glitch filters and the DMA requests; see "Board parts as built".
 - [ ] REG_PROT (F, ch. 71) for SIUL2: soft and hard locks, protected writes
       become transfer errors.
 - [ ] WKPU (F, ch. 72): wakeup and NMI to the core.
@@ -1407,7 +1408,7 @@ own base.
 | Q4 e200z4251n3 core | not started |
 | Q5 EFPU2 and SPE 1.1 engine | not started |
 | Q6 Clocks, modes, platform | not started |
-| Q7 Interrupts, timers, GPIO | in progress (2026-12-04): INTC_0 in software vector mode and PIT_0; SIUL2, STM, eTimer not started |
+| Q7 Interrupts, timers, GPIO | in progress (2026-12-04): INTC_0 in software vector mode, PIT_0 and SIUL2 (GPIO and external interrupts, with the board's LED and buttons); STM, eTimer not started |
 | Q8 Communication, DMA | in progress (2026-12-04): FlexCAN_0-2 message buffers on a `can-bus` (`-M devkit-mpc5744p,canbus0=<id>`); Rx FIFO, DSPI, DMA not started |
 | Q9 Analog, motor control | in progress (2026-12-04): ADC_1 register stub with settable inputs; the rest not started |
 | Q10 Safety, flash | not started |
@@ -1442,7 +1443,7 @@ and XCP on FlexCAN_0, ADC_1 channel 6).
   interrupt output. No Rx FIFO, no bit timing, no error states.
 - `hw/adc/mpc5744p_adc.c`: registers keep their values, `ADC_CDRn` reads the
   QOM property `input[n]`.
-- MC_ME, MC_CGM, PLLDIG and SIUL2 are still unimplemented devices: the
+- MC_ME, MC_CGM and PLLDIG are still unimplemented devices: the
   firmware's mode transition loop ends because `MC_ME_GS` reads 0.
 - Test, in a user namespace with a `vcan` interface and
   `can-host-socketcan`: UART counter lines, CAN frames 0x100 at 1 Hz and
@@ -1476,6 +1477,46 @@ and XCP on FlexCAN_0, ADC_1 channel 6).
   booted: 40p, openbsd, 74xx, amiga, bamboo, mac, mpc8544ds, ppe42,
   replay, sam460ex, tuxrun, virtex_ml507.
 - `make check-tcg`: not applicable to `ppc-softmmu` (D1).
+
+### Board parts as built (2026-12-04)
+
+What the DEVKIT-MPC5744P exposes, and where it is on `devkit-mpc5744p`:
+
+| Board part | Pins | In QEMU |
+| --- | --- | --- |
+| USB virtual COM port (OpenSDA) | LINFlexD_1, PD9/PD12 | `serial0` |
+| LIN connector | LINFlexD_0, PB2/PB3, through the LIN transceiver | `serial1`: the transceiver only shifts levels, so the chardev is the wire, byte for byte |
+| CAN connector | FlexCAN_0, PB0/PB1, through the CAN transceiver | `canbus0` |
+| RGB LED | PC11 red, PC12 green, PC13 blue, lit when low | LED devices on the SIUL2 pads; `led-red`, `led-green`, `led-blue` (read-only) |
+| SW1, SW2 | PF12, PF13 (REQ30, REQ31), high when pressed | `sw1`, `sw2` (`qom-set`, or `-M devkit-mpc5744p,sw1=on`) |
+| Potentiometer | PE12, ADC1_AN6 | `potentiometer`, 0 to 4095 (alias of `adc_1` `input[6]`) |
+| Reset button | RESET_B | `system_reset` |
+| Headers | every other pad | `pad-in` and `pad-out` GPIO lines of `/machine/soc/siul2`; CAN_1 and CAN_2 on `canbus1` and `canbus2` |
+
+- `hw/gpio/mpc5744p_siul2.c`: pads, the three views of the output data,
+  inputs with pulls and open drain, the 32 external interrupts on INTC
+  vectors 243-246. qtest `mpc5744p-siul2-test` (5).
+- `tests/qtest/devkit-mpc5744p-test.c` (3): LED polarity, the buttons with
+  SW1 as REQ30, the potentiometer.
+- `Hello_World_PLL_Interrupt` (clang, lld) counts on the three LED colours.
+
+Still different from the board:
+
+- **Pin muxing is not enforced.** LINFlexD and FlexCAN are wired to their
+  pads whatever MSCR[SSS] and the IMCRs say, so firmware that forgets the
+  muxing works here and not on the board.
+- **LIN echo.** On a LIN bus the transceiver returns every transmitted byte
+  on RXD. `serial1` has no such echo; whether the board shows it depends on
+  the transceiver being powered (board documents, Open items).
+- **LIN break.** LINFlexD is modelled in UART mode only (Q8), so a LIN
+  master's break field does not reach `serial1` yet.
+- **ADC.** `ADC_1` is still the register stub: the potentiometer value
+  reads back in `ADC_CDR6`, but ISR[ECH] never sets, which the
+  `ADC_MPC5744P` example waits for (Q9).
+- **Clocks.** The 40 MHz XOSC, PLLDIG, MC_CGM and MC_ME are not modelled
+  (Q6); the mode transition loops end because `MC_ME_GS` reads 0.
+- **MSCR reset value** (0x00840000, from the register figure of 16.2.11) and
+  the MIDR1 mask revision are to be read from the board (T3).
 
 ## Open items
 
