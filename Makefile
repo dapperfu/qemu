@@ -26,7 +26,7 @@ quiet-command-run = $(if $(V),,$(if $2,printf "  %-7s %s\n" $2 $3 && ))$1
 quiet-@ = $(if $(V),,@)
 quiet-command = $(quiet-@)$(call quiet-command-run,$1,$2,$3)
 
-UNCHECKED_GOALS := TAGS gtags cscope ctags dist \
+UNCHECKED_GOALS := TAGS gtags cscope ctags dist deb deb-clean \
     help check-help print-% \
     docker docker-% lcitool-refresh vm-help vm-test vm-build-%
 
@@ -284,6 +284,7 @@ export DESTDIR
 include $(SRC_PATH)/tests/lcitool/Makefile.include
 include $(SRC_PATH)/tests/docker/Makefile.include
 include $(SRC_PATH)/tests/vm/Makefile.include
+include $(SRC_PATH)/scripts/deb.mak
 
 print-help-run = printf "  %-30s - %s\\n" "$1" "$2"
 print-help = @$(call print-help-run,$1,$2)
@@ -309,6 +310,7 @@ help:
 	$(call print-help,clean,Remove most generated files but keep the config)
 	$(call print-help,distclean,Remove all generated files)
 	$(call print-help,dist,Build a distributable tarball)
+	$(call print-help,deb,Build a Debian package that installs to /opt/nxp)
 	@echo  ''
 	@echo  'Linux-user targets:'
 	$(call print-help,update-linux-vdso,Build linux-user vdso images)

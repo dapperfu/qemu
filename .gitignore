@@ -1,5 +1,7 @@
 /GNUmakefile
 /build/
+/build-deb/
+/*.deb
 /roms/hexagon-firmware-build/
 /.cache/
 /.vscode/
