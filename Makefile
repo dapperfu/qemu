@@ -310,7 +310,7 @@ help:
 	$(call print-help,clean,Remove most generated files but keep the config)
 	$(call print-help,distclean,Remove all generated files)
 	$(call print-help,dist,Build a distributable tarball)
-	$(call print-help,deb,Build a Debian package that installs to /opt/nxp)
+	$(call print-help,deb,Build a Debian package that installs to /opt/e200-toolchain)
 	@echo  ''
 	@echo  'Linux-user targets:'
 	$(call print-help,update-linux-vdso,Build linux-user vdso images)

@@ -11,9 +11,12 @@
 # configures its own build directory, $(DEB_BUILD).
 #
 # The package holds qemu-system-ppc and the firmware it loads. It installs
-# to /opt/nxp/powerpc-vle-qemu, next to the powerpc-vle-llvm toolchain, and
-# puts nothing else on the system except its copyright file, so
-# "dpkg -r powerpc-vle-qemu" removes it completely.
+# to /opt/e200-toolchain, the prefix that holds everything for the e200:
+# the powerpc-vle-llvm toolchain of the LLVM fork installs there as well.
+# The emulator is $(DEB_PREFIX)/bin/qemu-system-ppc and its firmware is in
+# $(DEB_PREFIX)/share/qemu. Apart from its copyright file the package puts
+# nothing outside the prefix, and "dpkg -r powerpc-vle-qemu" takes out its
+# own files and leaves the rest of the prefix alone.
 #
 # QEMU is configured with --without-default-features so that the package
 # does not pick up whatever development libraries the build host happens to
@@ -21,7 +24,7 @@
 # line is worked out from the binary with dpkg-shlibdeps.
 
 DEB_NAME    ?= powerpc-vle-qemu
-DEB_PREFIX  ?= /opt/nxp/$(DEB_NAME)
+DEB_PREFIX  ?= /opt/e200-toolchain
 DEB_BUILD   ?= build-deb
 DEB_OUT     ?= $(DEB_NAME).deb
 DEB_JOBS    ?= $(shell nproc)

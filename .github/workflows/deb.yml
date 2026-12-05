@@ -53,7 +53,7 @@ jobs:
       - name: Install and run the package
         run: |
           sudo apt-get install -y ./powerpc-vle-qemu.deb
-          qemu=/opt/nxp/powerpc-vle-qemu/bin/qemu-system-ppc
+          qemu=/opt/e200-toolchain/bin/qemu-system-ppc
           $qemu --version
           $qemu -machine help | grep devkit-mpc5744p
 

@@ -82,8 +82,10 @@ Debian package
 
 run in the source tree configures and builds in build-deb and writes
 powerpc-vle-qemu.deb. The package installs qemu-system-ppc and its
-firmware to /opt/nxp/powerpc-vle-qemu, next to the powerpc-vle-llvm
-toolchain of the LLVM fork. The settings are at the top of
+firmware to /opt/e200-toolchain, the prefix that holds everything for
+the e200 and that the powerpc-vle-llvm toolchain of the LLVM fork
+installs to as well. The emulator is
+/opt/e200-toolchain/bin/qemu-system-ppc. The settings are at the top of
 scripts/deb.mak; "make deb-clean" removes the package and its staging
 tree and keeps the build.
 
