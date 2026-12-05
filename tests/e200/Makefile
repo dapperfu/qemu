@@ -13,6 +13,11 @@
 # flash, found by the SSCM boot search; output on LINFlexD_1) the same
 # way. A run passes when it exits 0 and its log ends in "boot: PASS".
 #
+# `check-sil` runs devkit_sil.elf with sil_harness.py on the
+# software-in-the-loop bridge (docs/system/ppc/e200-sil.rst), twice on
+# each CPU: the harness plays the buttons and the potentiometer and
+# checks the LEDs, and the two traces of the bridge have to be the same.
+#
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 SRC_DIR := $(dir $(lastword $(MAKEFILE_LIST)))
@@ -40,9 +45,12 @@ BOOKE_CPUS := e200z446n3 e200z760n3
 DEVKIT_LDFLAGS := $(BOOKE_CFLAGS) -fuse-ld=lld -nostdlib -static \
                   -T $(SRC_DIR)devkit.ld
 DEVKIT_IMAGES := devkit_boot
+# Run by sil_harness.py, not on their own
+SIL_IMAGES := devkit_sil
 DEVKIT_CPUS := e200z446n3 e200z760n3
 
-all: $(IMAGES:%=$(BUILD)/%.elf) $(DEVKIT_IMAGES:%=$(BUILD)/%.elf)
+all: $(IMAGES:%=$(BUILD)/%.elf) $(DEVKIT_IMAGES:%=$(BUILD)/%.elf) \
+     $(SIL_IMAGES:%=$(BUILD)/%.elf)
 
 $(BUILD):
 	mkdir -p $@
@@ -93,8 +101,29 @@ check-devkit: $(DEVKIT_IMAGES:%=$(BUILD)/%.elf)
 	done; \
 	exit $$status
 
+check-sil: $(SIL_IMAGES:%=$(BUILD)/%.elf)
+	@status=0; \
+	for img in $(SIL_IMAGES); do \
+	  for cpu in $(DEVKIT_CPUS); do \
+	    log=$(BUILD)/$$img-$$cpu.log; \
+	    ok=1; \
+	    for run in 1 2; do \
+	      timeout $(TIMEOUT) python3 $(SRC_DIR)sil_harness.py \
+	        --qemu $(QEMU) --cpu $$cpu \
+	        --trace $(BUILD)/$$img-$$cpu.trace$$run \
+	        $(BUILD)/$$img.elf > $$log 2>&1 || ok=0; \
+	    done; \
+	    if [ $$ok -eq 1 ] && cmp -s $(BUILD)/$$img-$$cpu.trace1 \
+	                              $(BUILD)/$$img-$$cpu.trace2; then \
+	      echo "PASS $$img on $$cpu"; \
+	    else echo "FAIL $$img on $$cpu"; \
+	         cat $$log; status=1; fi; \
+	  done; \
+	done; \
+	exit $$status
+
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all check check-devkit clean
+.PHONY: all check check-devkit check-sil clean
 .SECONDARY:
