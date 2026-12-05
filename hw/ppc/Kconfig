@@ -173,6 +173,7 @@ config DEVKIT_MPC5744P
     default y
     depends on PPC
     select MPC5744P_SOC
+    select LED
 
 config E500
     bool

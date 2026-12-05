@@ -1,0 +1,128 @@
+/*
+ * qtest for what the DEVKIT-MPC5744P board adds around the MPC5744P
+ *
+ * e200 fork only (github.com/dapperfu/qemu, branch e200-vle-mpc5744p).
+ * Written with AI assistance; under docs/devel/code-provenance.rst it must
+ * never be submitted to upstream QEMU.
+ *
+ * The wiring is the one the NXP examples for the board rely on: the RGB
+ * LED on PC11, PC12 and PC13 (lit when low), SW1 and SW2 on PF12 and PF13
+ * (high when pressed, REQ30 and REQ31 of MPC5744PRM Table 4-7) and the
+ * potentiometer on ADC1_AN6.
+ *
+ * Copyright (c) 2026 the e200 fork authors.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "qemu/osdep.h"
+#include "libqtest.h"
+
+#define SIUL2       0xFFFC0000
+#define DISR0       (SIUL2 + 0x10)
+#define DIRER0      (SIUL2 + 0x18)
+#define IREER0      (SIUL2 + 0x28)
+#define MSCR(n)     (SIUL2 + 0x240 + 4 * (n))
+#define IMCR(n)     (SIUL2 + 0xA40 + 4 * (n))
+#define GPDO(n)     (SIUL2 + 0x1300 + (n))
+#define GPDI(n)     (SIUL2 + 0x1500 + (n))
+
+#define MSCR_OBE    0x02000000
+#define MSCR_IBE    0x00080000
+
+#define ADC1_CDR(n) (0xFFE04000 + 0x100 + 4 * (n))
+#define CDR_VALID   0x00080000
+
+#define PC11        43
+#define PC12        44
+#define PC13        45
+#define PF12        92
+#define PF13        93
+
+static const struct {
+    const char *prop;
+    int pad;
+} leds[] = {
+    { "led-red", PC11 }, { "led-green", PC12 }, { "led-blue", PC13 },
+};
+
+static void test_leds(void)
+{
+    QTestState *qts = qtest_init("-M devkit-mpc5744p");
+    int i, j;
+
+    for (i = 0; i < ARRAY_SIZE(leds); i++) {
+        /* Dark while the pad is not driven, whatever PDO holds */
+        g_assert_false(qtest_qom_get_bool(qts, "/machine", leds[i].prop));
+        qtest_writel(qts, MSCR(leds[i].pad), MSCR_OBE);
+        g_assert_true(qtest_qom_get_bool(qts, "/machine", leds[i].prop));
+        qtest_writeb(qts, GPDO(leds[i].pad), 1);
+        g_assert_false(qtest_qom_get_bool(qts, "/machine", leds[i].prop));
+        qtest_writeb(qts, GPDO(leds[i].pad), 0);
+        for (j = 0; j < ARRAY_SIZE(leds); j++) {
+            g_assert(qtest_qom_get_bool(qts, "/machine", leds[j].prop) ==
+                     (j <= i));
+        }
+    }
+
+    qtest_system_reset(qts);
+    for (i = 0; i < ARRAY_SIZE(leds); i++) {
+        g_assert_false(qtest_qom_get_bool(qts, "/machine", leds[i].prop));
+    }
+    qtest_quit(qts);
+}
+
+static void test_buttons(void)
+{
+    QTestState *qts = qtest_init("-M devkit-mpc5744p,sw2=on");
+
+    qtest_irq_intercept_out_named(qts, "/machine/soc/siul2", "sysbus-irq");
+
+    qtest_writel(qts, MSCR(PF12), MSCR_IBE);
+    qtest_writel(qts, MSCR(PF13), MSCR_IBE);
+    g_assert_cmphex(qtest_readw(qts, GPDI(PF12)), ==, 0x0001);
+    g_assert_false(qtest_qom_get_bool(qts, "/machine", "sw1"));
+    g_assert_true(qtest_qom_get_bool(qts, "/machine", "sw2"));
+
+    /* SW1 as REQ30, as the FCCU example sets it up */
+    qtest_writel(qts, IMCR(203), 1);
+    qtest_writel(qts, IREER0, 1u << 30);
+    qtest_writel(qts, DIRER0, 1u << 30);
+    g_assert_false(qtest_get_irq(qts, 3));
+
+    qtest_qom_set_bool(qts, "/machine", "sw1", true);
+    g_assert_cmphex(qtest_readw(qts, GPDI(PF12)), ==, 0x0101);
+    g_assert_cmphex(qtest_readl(qts, DISR0), ==, 1u << 30);
+    g_assert_true(qtest_get_irq(qts, 3));
+    qtest_writel(qts, DISR0, 1u << 30);
+
+    qtest_qom_set_bool(qts, "/machine", "sw1", false);
+    qtest_qom_set_bool(qts, "/machine", "sw2", false);
+    g_assert_cmphex(qtest_readw(qts, GPDI(PF12)), ==, 0x0000);
+    g_assert_cmphex(qtest_readl(qts, DISR0), ==, 0);
+    g_assert_false(qtest_get_irq(qts, 3));
+    qtest_quit(qts);
+}
+
+static void test_potentiometer(void)
+{
+    QTestState *qts = qtest_init("-M devkit-mpc5744p");
+
+    g_assert_cmphex(qtest_readl(qts, ADC1_CDR(6)), ==, CDR_VALID);
+    qtest_qmp_assert_success(qts, "{'execute': 'qom-set', 'arguments': "
+                             "{'path': '/machine', "
+                             "'property': 'potentiometer', 'value': 2048}}");
+    g_assert_cmphex(qtest_readl(qts, ADC1_CDR(6)), ==, CDR_VALID | 2048);
+    g_assert_cmphex(qtest_readl(qts, ADC1_CDR(5)), ==, CDR_VALID);
+    qtest_quit(qts);
+}
+
+int main(int argc, char **argv)
+{
+    g_test_init(&argc, &argv, NULL);
+
+    qtest_add_func("/devkit-mpc5744p/leds", test_leds);
+    qtest_add_func("/devkit-mpc5744p/buttons", test_buttons);
+    qtest_add_func("/devkit-mpc5744p/potentiometer", test_potentiometer);
+    return g_test_run();
+}

@@ -8,8 +8,26 @@
  * The board is an MPC5744P (hw/ppc/mpc5744p_soc.c) with:
  *   serial0  LINFlexD_1, the USB virtual COM port of the OpenSDA
  *            interface (PD9 TX / PD12 RX)
- *   serial1  LINFlexD_0, wired to the motherboard LIN PHY (PB2 / PB3)
- * The 40 MHz XOSC, the LED, the buttons and CAN come with plan Q6-Q8.
+ *   serial1  LINFlexD_0 (PB2 TX / PB3 RX), which the board takes to its
+ *            LIN transceiver. The transceiver only shifts levels, so the
+ *            LIN connector carries what the UART sends and receives: the
+ *            backend of serial1 stands for that wire, byte for byte
+ *   canbus0  FlexCAN_0 (PB0 TX / PB1 RX) behind the CAN transceiver;
+ *            canbus1 and canbus2 are CAN_1 and CAN_2, which the board
+ *            brings to its headers without a transceiver
+ *   RGB LED  PC11 red, PC12 green, PC13 blue, lit while the pad is driven
+ *            low. The read-only properties led-red, led-green and
+ *            led-blue tell whether each one is lit
+ *   SW1, SW2 on PF12 and PF13 (REQ30 and REQ31), high while pressed. The
+ *            properties sw1 and sw2 press and release them (qom-set)
+ *   potentiometer
+ *            on PE12, ADC1_AN6. The property potentiometer is its
+ *            position as the 12-bit conversion result, 0 to 4095
+ *   reset    the reset button is system_reset
+ * The pin numbers are those the NXP examples for the board use; its
+ * schematic is not among the fork's reference documents. The other pads
+ * go to the board's headers: they are the pad-in and pad-out GPIO lines of
+ * /machine/soc/siul2. The 40 MHz XOSC comes with the clock modules.
  *
  * The default core is e200z4251n3, the DEVKIT's core. e200z446n3 and
  * e200z760n3 run the same SoC with a core that also executes Book E code
@@ -40,12 +58,15 @@
 #include "qemu/osdep.h"
 #include "qemu/error-report.h"
 #include "qapi/error.h"
+#include "qapi/visitor.h"
 #include "cpu.h"
 #include "elf.h"
 #include "hw/core/boards.h"
 #include "hw/core/loader.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/core/irq.h"
 #include "hw/core/qdev-properties-system.h"
+#include "hw/misc/led.h"
 #include "hw/ppc/mpc5744p_soc.h"
 #include "system/block-backend.h"
 #include "system/blockdev.h"
@@ -60,8 +81,30 @@ typedef struct DevkitMPC5744PMachineState {
     MPC5744PSoCState soc;
     bool test_device;
     bool boot_tlb_map;
+    bool sw[2];
+    bool built;
     CanBusState *canbus[MPC5744P_NUM_FLEXCAN];
 } DevkitMPC5744PMachineState;
+
+#define PAD(port, n)        MPC5744P_SIUL2_PAD(port, n)
+
+/* The RGB LED: each cathode on a pad, the anodes on the supply */
+static const struct {
+    const char *name;       /* the machine property */
+    const char *desc;       /* the LED device */
+    LEDColor color;
+    int pad;
+} devkit_leds[] = {
+    { "led-red",   "rgb-red",   LED_COLOR_RED,   PAD('C', 11) },
+    { "led-green", "rgb-green", LED_COLOR_GREEN, PAD('C', 12) },
+    { "led-blue",  "rgb-blue",  LED_COLOR_BLUE,  PAD('C', 13) },
+};
+
+/* SW1 and SW2: to the supply while pressed, pulled down otherwise */
+static const int devkit_sw_pad[] = { PAD('F', 12), PAD('F', 13) };
+
+/* The potentiometer is on PE12, channel 6 of ADC_1 */
+#define DEVKIT_POT_INPUT    "input[6]"
 
 DECLARE_INSTANCE_CHECKER(DevkitMPC5744PMachineState, DEVKIT_MPC5744P_MACHINE,
                          TYPE_DEVKIT_MPC5744P_MACHINE)
@@ -101,10 +144,21 @@ static void devkit_load_pflash(DevkitMPC5744PMachineState *dms)
                        MPC5744P_CFLASH_BASE);
 }
 
+static void devkit_set_sw(DevkitMPC5744PMachineState *dms, int n, bool pressed)
+{
+    dms->sw[n] = pressed;
+    /* Before the machine is built the value waits in dms->sw */
+    if (dms->built) {
+        qemu_set_irq(qdev_get_gpio_in_named(DEVICE(&dms->soc.siul2),
+                                            MPC5744P_SIUL2_PAD_IN,
+                                            devkit_sw_pad[n]), pressed);
+    }
+}
+
 static void devkit_mpc5744p_init(MachineState *machine)
 {
     DevkitMPC5744PMachineState *dms = DEVKIT_MPC5744P_MACHINE(machine);
-    DeviceState *soc;
+    DeviceState *soc, *siul2;
     int i;
 
     if (kvm_enabled()) {
@@ -129,6 +183,29 @@ static void devkit_mpc5744p_init(MachineState *machine)
                                  OBJECT(dms->canbus[i]), &error_fatal);
     }
     sysbus_realize(SYS_BUS_DEVICE(soc), &error_fatal);
+    dms->built = true;
+    object_property_add_alias(OBJECT(machine), "potentiometer",
+                              OBJECT(&dms->soc.adc1), DEVKIT_POT_INPUT);
+    object_property_set_description(OBJECT(machine), "potentiometer",
+        "Position of the potentiometer as the ADC1_AN6 result, 0 to 4095");
+
+    siul2 = DEVICE(&dms->soc.siul2);
+    for (i = 0; i < ARRAY_SIZE(devkit_leds); i++) {
+        LEDState *led = led_create_simple(OBJECT(machine),
+                                          GPIO_POLARITY_ACTIVE_LOW,
+                                          devkit_leds[i].color,
+                                          devkit_leds[i].desc);
+
+        /* An undriven pad sits at the supply, on the other side of the LED */
+        qemu_irq_raise(qdev_get_gpio_in_named(siul2, MPC5744P_SIUL2_PAD_IN,
+                                              devkit_leds[i].pad));
+        qdev_connect_gpio_out_named(siul2, MPC5744P_SIUL2_PAD_OUT,
+                                    devkit_leds[i].pad,
+                                    qdev_get_gpio_in(DEVICE(led), 0));
+    }
+    for (i = 0; i < ARRAY_SIZE(devkit_sw_pad); i++) {
+        devkit_set_sw(dms, i, dms->sw[i]);
+    }
 
     devkit_load_pflash(dms);
 
@@ -168,6 +245,36 @@ static void devkit_set_boot_tlb_map(Object *obj, bool value, Error **errp)
     DEVKIT_MPC5744P_MACHINE(obj)->boot_tlb_map = value;
 }
 
+static void devkit_get_led(Object *obj, Visitor *v, const char *name,
+                           void *opaque, Error **errp)
+{
+    DevkitMPC5744PMachineState *dms = DEVKIT_MPC5744P_MACHINE(obj);
+    int pad = devkit_leds[(uintptr_t)opaque].pad;
+    bool lit = dms->built && !mpc5744p_siul2_pad_level(&dms->soc.siul2, pad);
+
+    visit_type_bool(v, name, &lit, errp);
+}
+
+static void devkit_get_sw(Object *obj, Visitor *v, const char *name,
+                          void *opaque, Error **errp)
+{
+    DevkitMPC5744PMachineState *dms = DEVKIT_MPC5744P_MACHINE(obj);
+    bool pressed = dms->sw[(uintptr_t)opaque];
+
+    visit_type_bool(v, name, &pressed, errp);
+}
+
+static void devkit_prop_set_sw(Object *obj, Visitor *v, const char *name,
+                               void *opaque, Error **errp)
+{
+    bool pressed;
+
+    if (visit_type_bool(v, name, &pressed, errp)) {
+        devkit_set_sw(DEVKIT_MPC5744P_MACHINE(obj), (uintptr_t)opaque,
+                      pressed);
+    }
+}
+
 static void devkit_mpc5744p_instance_init(Object *obj)
 {
     DevkitMPC5744PMachineState *dms = DEVKIT_MPC5744P_MACHINE(obj);
@@ -193,6 +300,7 @@ static void devkit_mpc5744p_class_init(ObjectClass *oc, const void *data)
         POWERPC_CPU_TYPE_NAME("e200z760n3"),
         NULL,
     };
+    int i;
 
     mc->desc = "NXP DEVKIT-MPC5744P (e200z4251n3; z446n3/z760n3 are "
                "what-if cores; e200 fork)";
@@ -214,6 +322,25 @@ static void devkit_mpc5744p_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "boot-tlb-map",
         "On MMU cores, map flash, SRAM, DMEM and the peripheral windows in "
         "TLB1 at reset (off: only the e200z4RM 10.6.7 entry 0)");
+
+    for (i = 0; i < ARRAY_SIZE(devkit_leds); i++) {
+        object_class_property_add(oc, devkit_leds[i].name, "bool",
+                                  &bool_type_info,
+                                  devkit_get_led, NULL, NULL,
+                                  (void *)(uintptr_t)i);
+        object_class_property_set_description(oc, devkit_leds[i].name,
+            "Whether this colour of the RGB LED is lit (read-only)");
+    }
+    for (i = 0; i < ARRAY_SIZE(devkit_sw_pad); i++) {
+        g_autofree char *name = g_strdup_printf("sw%d", i + 1);
+
+        object_class_property_add(oc, name, "bool", &bool_type_info,
+                                  devkit_get_sw,
+                                  devkit_prop_set_sw, NULL,
+                                  (void *)(uintptr_t)i);
+        object_class_property_set_description(oc, name,
+            "Push button: on while pressed");
+    }
 }
 
 static const TypeInfo devkit_mpc5744p_machine_info = {
