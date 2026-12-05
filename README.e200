@@ -1,22 +1,54 @@
-e200 / VLE / MPC5744P fork branch
-=================================
+e200 / VLE fork of QEMU for automotive controller testing
+=========================================================
 
-This branch (e200-vle-mpc5744p) of github.com/dapperfu/qemu adds e200z4
-CPU models, the PowerPC VLE instruction set, SPE, SPE2 and EFPU2, and a
-devkit-mpc5744p machine for the NXP DEVKIT-MPC5744P board.
+This branch (e200-vle-mpc5744p) of github.com/dapperfu/qemu is a fork of
+QEMU for the NXP e200 cores: the 32-bit PowerPC Book E embedded
+processors found in the MPC55xx, MPC56xx and MPC57xx microcontrollers
+that automotive controllers (ECUs) are built on. It adds the e200z4 CPU
+models, the PowerPC VLE instruction set, SPE, SPE2 and EFPU2, and a
+devkit-mpc5744p machine for the NXP DEVKIT-MPC5744P board with its
+peripherals (INTC, PIT, LINFlexD, FlexCAN, ADC).
 
-Its purpose is serial round-trip testing: QEMU exposes the board's serial
-bus as a virtual serial port, so the same host-side tests run against QEMU
-and against the real board.
+Everything the fork adds to QEMU is written by an AI agent (Claude) under
+the direction of a person. See "AI-only fork, never upstream" below.
 
-Fork only, never upstream
--------------------------
+Purpose: SIL and HIL testing
+----------------------------
 
-This branch is written with AI assistance. QEMU declines any contribution
-that includes or derives from AI-generated content
-(docs/devel/code-provenance.rst, AGENTS.md). Nothing from this branch may
-be posted to qemu-devel or offered as an upstream patch. Every new file
-says so in its header comment.
+The fork exists to test automotive controller software without a bench
+full of hardware, and to keep that testing comparable with the hardware.
+
+- Software in the loop (SIL): the unmodified controller image, the same
+  ELF that would be flashed to the microcontroller, runs in QEMU on a
+  workstation or a CI machine. The test harness talks to it over the
+  emulated serial and CAN interfaces.
+- Hardware in the loop (HIL): the same harness and the same tests run
+  against the real DEVKIT-MPC5744P board. QEMU exposes the board's serial
+  bus as a virtual serial port, so a host-side test cannot tell which of
+  the two it is driving.
+
+A test that passes in one and fails in the other points at a difference
+between the model and the silicon. The board is the reference: where it
+and a manual disagree, the emulator models the board.
+
+The images under test are built with the e200/VLE fork of LLVM, which is
+packaged alongside this one (see "Debian package").
+
+AI-only fork, never upstream
+----------------------------
+
+The e200 work in this branch is AI-generated: the code, the tests and the
+commit messages are produced by an AI agent that a person directs. The
+commits say so in an "Assisted-by:" trailer, and every new file says in
+its header comment that it belongs to the fork.
+
+QEMU declines any contribution that includes or derives from AI-generated
+content (docs/devel/code-provenance.rst, AGENTS.md). Nothing from this
+branch may be posted to qemu-devel or offered as an upstream patch. The
+fork is kept current with upstream QEMU, but changes only flow one way.
+
+It is an emulator for development and test. It is not a qualified tool
+in the sense of ISO 26262 and is no substitute for testing on the target.
 
 Plan
 ----
