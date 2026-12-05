@@ -1492,6 +1492,7 @@ What the DEVKIT-MPC5744P exposes, and where it is on `devkit-mpc5744p`:
 | Potentiometer | PE12, ADC1_AN6 | `potentiometer`, 0 to 4095 (alias of `adc_1` `input[6]`) |
 | Reset button | RESET_B | `system_reset` |
 | Headers | every other pad | `pad-in` and `pad-out` GPIO lines of `/machine/soc/siul2`; CAN_1 and CAN_2 on `canbus1` and `canbus2` |
+| A test harness on the pins | every pad, ADC_1 inputs | `-M devkit-mpc5744p,sil=<chardev>`: the software-in-the-loop bridge (2026-12-05, below) |
 
 - `hw/gpio/mpc5744p_siul2.c`: pads, the three views of the output data,
   inputs with pulls and open drain, the 32 external interrupts on INTC
@@ -1499,6 +1500,35 @@ What the DEVKIT-MPC5744P exposes, and where it is on `devkit-mpc5744p`:
 - `tests/qtest/devkit-mpc5744p-test.c` (3): LED polarity, the buttons with
   SW1 as REQ30, the potentiometer.
 - `Hello_World_PLL_Interrupt` (clang, lld) counts on the three LED colours.
+
+### Software-in-the-loop bridge (2026-12-05)
+
+`hw/misc/e200_sil.c`, on the chardev named by the `sil` machine property;
+the protocol is in `docs/system/ppc/e200-sil.rst`. One JSON object on a
+line each way, with a version, a session, a sequence number and the
+virtual time in every message. It is for a harness outside QEMU (a plant
+model, a Python test), apart from QMP and from qtest, and it adds to D14:
+the buses keep their own host interfaces there.
+
+- Done: `hello` and `capabilities` (pins, analog inputs, what is not
+  supported), `drive_gpio` and `drive_analog` (in millivolts, against
+  `adc-vref-mv`), both at once or at a virtual time, `gpio_changed` for
+  every pad, `advance_time` and `run_until` in the deterministic time
+  mode, `reset`, and an error with a code for everything refused.
+- The bridge sits on the SIUL2 `pad-out` lines and drives `pad-in`, so
+  the SIUL2 decides what a level from outside does. A level on a pad the
+  firmware drives is accepted and reported as contention.
+- With `-icount` the machine stops at exactly the time asked for. A
+  timer of the virtual clock must not call `vm_stop()` from the main
+  loop (it waits for itself); the bridge asks the main loop to stop.
+- qtest `devkit-mpc5744p-sil-test` (5). `check-qtest-ppc` (release): 26
+  OK, 2 skipped as in the Q0 baseline.
+- Not done: `uart_rx`/`uart_tx` and `can_rx`/`can_tx` (use `-serial` and
+  `canbusN`), `pwm_edge`, `interrupt`, `watchdog_reset` (a watchdog reset
+  shows as `reset`, without its cause); a firmware image driven through
+  the bridge in `tests/e200`; a Python client library; trace capture and
+  replay; migration of the bridge. The 3.3 V default of `adc-vref-mv` is
+  an assumption until the schematic is in `reference/`.
 
 Still different from the board:
 
