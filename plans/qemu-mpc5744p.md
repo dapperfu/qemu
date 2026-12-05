@@ -1410,7 +1410,7 @@ own base.
 | Q6 Clocks, modes, platform | not started |
 | Q7 Interrupts, timers, GPIO | in progress (2026-12-04): INTC_0 in software vector mode, PIT_0 and SIUL2 (GPIO and external interrupts, with the board's LED and buttons); STM, eTimer not started |
 | Q8 Communication, DMA | in progress (2026-12-04): FlexCAN_0-2 message buffers on a `can-bus` (`-M devkit-mpc5744p,canbus0=<id>`); Rx FIFO, DSPI, DMA not started |
-| Q9 Analog, motor control | in progress (2026-12-04): ADC_1 register stub with settable inputs; the rest not started |
+| Q9 Analog, motor control | in progress (2026-12-04): ADC_1 with software-started conversions and settable inputs; the rest not started |
 | Q10 Safety, flash | not started |
 | Q11 SPE2, e200z760n3 | not started |
 | Q14 Ethernet, FlexRay, SENT, Zipwire | not started |
@@ -1441,8 +1441,8 @@ and XCP on FlexCAN_0, ADC_1 channel 6).
 - `hw/net/can/mpc5744p_flexcan.c`: written new, because
   `hw/net/can/flexcan.c` is tied to the i.MX clock controller and has one
   interrupt output. No Rx FIFO, no bit timing, no error states.
-- `hw/adc/mpc5744p_adc.c`: registers keep their values, `ADC_CDRn` reads the
-  QOM property `input[n]`.
+- `hw/adc/mpc5744p_adc.c`: at first a stub whose `ADC_CDRn` read the QOM
+  property `input[n]`; it converts since "Board parts as built".
 - MC_ME, MC_CGM and PLLDIG are still unimplemented devices: the
   firmware's mode transition loop ends because `MC_ME_GS` reads 0.
 - Test, in a user namespace with a `vcan` interface and
@@ -1510,9 +1510,13 @@ Still different from the board:
   the transceiver being powered (board documents, Open items).
 - **LIN break.** LINFlexD is modelled in UART mode only (Q8), so a LIN
   master's break field does not reach `serial1` yet.
-- **ADC.** `ADC_1` is still the register stub: the potentiometer value
-  reads back in `ADC_CDR6`, but ISR[ECH] never sets, which the
-  `ADC_MPC5744P` example waits for (Q9).
+- **ADC.** `ADC_1` converts (normal, scan and injected chains, the status
+  flags, the ADC_EOC interrupt, calibration that passes at once); the
+  `ADC_MPC5744P` example shows the potentiometer on the LED. The length of
+  a conversion (INPSAMP + 60 cycles) is an estimate to check on the board.
+  CTU and external triggers, DMA, the watchdog thresholds and the self
+  test are not modelled, and ADC_0, ADC_2 and ADC_3 are still
+  unimplemented slots (Q9).
 - **Clocks.** The 40 MHz XOSC, PLLDIG, MC_CGM and MC_ME are not modelled
   (Q6); the mode transition loops end because `MC_ME_GS` reads 0.
 - **MSCR reset value** (0x00840000, from the register figure of 16.2.11) and
