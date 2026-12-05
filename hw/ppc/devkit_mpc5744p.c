@@ -81,6 +81,7 @@ typedef struct DevkitMPC5744PMachineState {
     MPC5744PSoCState soc;
     bool test_device;
     bool boot_tlb_map;
+    bool lin_transceiver;
     bool sw[2];
     bool built;
     CanBusState *canbus[MPC5744P_NUM_FLEXCAN];
@@ -176,8 +177,15 @@ static void devkit_mpc5744p_init(MachineState *machine)
     /* serial0 is the USB virtual COM port, LINFlexD_1 */
     qdev_prop_set_chr(DEVICE(&dms->soc.linflexd[1]), "chardev",
                       serial_hd(0));
+    /*
+     * serial1 is the LIN bus, LINFlexD_0 behind the LIN transceiver. The
+     * transceiver puts what TXD sends on RXD as well, when it has its
+     * supply: it runs from the 12 V input of the board, not from USB.
+     */
     qdev_prop_set_chr(DEVICE(&dms->soc.linflexd[0]), "chardev",
                       serial_hd(1));
+    qdev_prop_set_bit(DEVICE(&dms->soc.linflexd[0]), "echo",
+                      dms->lin_transceiver);
     for (i = 0; i < MPC5744P_NUM_FLEXCAN; i++) {
         object_property_set_link(OBJECT(&dms->soc.flexcan[i]), "canbus",
                                  OBJECT(dms->canbus[i]), &error_fatal);
@@ -235,6 +243,16 @@ static void devkit_set_test_device(Object *obj, bool value, Error **errp)
     DEVKIT_MPC5744P_MACHINE(obj)->test_device = value;
 }
 
+static bool devkit_get_lin_transceiver(Object *obj, Error **errp)
+{
+    return DEVKIT_MPC5744P_MACHINE(obj)->lin_transceiver;
+}
+
+static void devkit_set_lin_transceiver(Object *obj, bool value, Error **errp)
+{
+    DEVKIT_MPC5744P_MACHINE(obj)->lin_transceiver = value;
+}
+
 static bool devkit_get_boot_tlb_map(Object *obj, Error **errp)
 {
     return DEVKIT_MPC5744P_MACHINE(obj)->boot_tlb_map;
@@ -281,6 +299,7 @@ static void devkit_mpc5744p_instance_init(Object *obj)
     int i;
 
     dms->boot_tlb_map = true;
+    dms->lin_transceiver = true;
     /* canbus0 is FlexCAN_0, on the board's transceiver: -object can-bus */
     for (i = 0; i < MPC5744P_NUM_FLEXCAN; i++) {
         g_autofree char *name = g_strdup_printf("canbus%d", i);
@@ -322,6 +341,12 @@ static void devkit_mpc5744p_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "boot-tlb-map",
         "On MMU cores, map flash, SRAM, DMEM and the peripheral windows in "
         "TLB1 at reset (off: only the e200z4RM 10.6.7 entry 0)");
+    object_class_property_add_bool(oc, "lin-transceiver",
+                                   devkit_get_lin_transceiver,
+                                   devkit_set_lin_transceiver);
+    object_class_property_set_description(oc, "lin-transceiver",
+        "The LIN transceiver has its 12 V supply, so LINFlexD_0 receives "
+        "what it sends (off: the board on USB power alone)");
 
     for (i = 0; i < ARRAY_SIZE(devkit_leds); i++) {
         object_class_property_add(oc, devkit_leds[i].name, "bool",

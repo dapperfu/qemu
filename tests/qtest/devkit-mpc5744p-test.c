@@ -7,8 +7,8 @@
  *
  * The wiring is the one the NXP examples for the board rely on: the RGB
  * LED on PC11, PC12 and PC13 (lit when low), SW1 and SW2 on PF12 and PF13
- * (high when pressed, REQ30 and REQ31 of MPC5744PRM Table 4-7) and the
- * potentiometer on ADC1_AN6.
+ * (high when pressed, REQ30 and REQ31 of MPC5744PRM Table 4-7), the
+ * potentiometer on ADC1_AN6 and the LIN transceiver on LINFlexD_0.
  *
  * Copyright (c) 2026 the e200 fork authors.
  *
@@ -36,6 +36,16 @@
 #define ADC_MCR_NSTART      0x01000000
 #define ADC_MCR_ADCLKSEL    0x00000100
 #define CDR_VALID   0x00080000
+
+#define LINFLEXD0   0xFBE84000
+#define LINFLEXD1   0xFFE90000
+#define LINCR1      0x00
+#define UARTCR      0x10
+#define UARTSR      0x14
+#define BDRL        0x38
+#define BDRM        0x3C
+#define UARTSR_DTF  0x00000002
+#define UARTSR_DRF  0x00000004
 
 #define PC11        43
 #define PC12        44
@@ -124,6 +134,39 @@ static void test_potentiometer(void)
     qtest_quit(qts);
 }
 
+/*
+ * LINFlexD_0 is behind the LIN transceiver, which puts what TXD sends on
+ * RXD too while it has its supply. LINFlexD_1 goes to the USB serial port
+ * and hears nothing back.
+ */
+static void lin_echo(const char *args, bool echo)
+{
+    static const uint32_t base[] = { LINFLEXD0, LINFLEXD1 };
+    QTestState *qts = qtest_init(args);
+    int i;
+
+    for (i = 0; i < ARRAY_SIZE(base); i++) {
+        /* UART mode, 8 bits, transmitter and receiver on */
+        qtest_writel(qts, base[i] + LINCR1, 0x81);
+        qtest_writel(qts, base[i] + UARTCR, 0x01);
+        qtest_writel(qts, base[i] + UARTCR, 0x33);
+        qtest_writel(qts, base[i] + LINCR1, 0x80);
+        qtest_writeb(qts, base[i] + BDRL + 3, 0xA5);
+        g_assert_cmphex(qtest_readl(qts, base[i] + UARTSR) &
+                        (UARTSR_DTF | UARTSR_DRF), ==,
+                        UARTSR_DTF | (i == 0 && echo ? UARTSR_DRF : 0));
+        g_assert_cmphex(qtest_readl(qts, base[i] + BDRM) & 0xff, ==,
+                        i == 0 && echo ? 0xA5 : 0);
+    }
+    qtest_quit(qts);
+}
+
+static void test_lin_echo(void)
+{
+    lin_echo("-M devkit-mpc5744p", true);
+    lin_echo("-M devkit-mpc5744p,lin-transceiver=off", false);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -131,5 +174,6 @@ int main(int argc, char **argv)
     qtest_add_func("/devkit-mpc5744p/leds", test_leds);
     qtest_add_func("/devkit-mpc5744p/buttons", test_buttons);
     qtest_add_func("/devkit-mpc5744p/potentiometer", test_potentiometer);
+    qtest_add_func("/devkit-mpc5744p/lin-echo", test_lin_echo);
     return g_test_run();
 }
