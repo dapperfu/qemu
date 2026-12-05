@@ -3,9 +3,8 @@ e200 / VLE fork of QEMU for automotive controller testing
 
 This branch (e200-vle-mpc5744p) of github.com/dapperfu/qemu is a fork of
 QEMU for the NXP e200 cores: the 32-bit PowerPC Book E embedded
-processors found in the MPC55xx, MPC56xx and MPC57xx microcontrollers
-that automotive controllers (ECUs) are built on. It adds the e200z4 CPU
-models, the PowerPC VLE instruction set, SPE, SPE2 and EFPU2, and a
+processors of microcontrollers such as the MPC5744P, which automotive
+controllers (ECUs) are built on. It adds the e200z4 CPU models, the PowerPC VLE instruction set, SPE, SPE2 and EFPU2, and a
 devkit-mpc5744p machine for the NXP DEVKIT-MPC5744P board with its
 peripherals (INTC, PIT, LINFlexD, FlexCAN, ADC).
 
@@ -46,9 +45,6 @@ QEMU declines any contribution that includes or derives from AI-generated
 content (docs/devel/code-provenance.rst, AGENTS.md). Nothing from this
 branch may be posted to qemu-devel or offered as an upstream patch. The
 fork is kept current with upstream QEMU, but changes only flow one way.
-
-It is an emulator for development and test. It is not a qualified tool
-in the sense of ISO 26262 and is no substitute for testing on the target.
 
 Plan
 ----

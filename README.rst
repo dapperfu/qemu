@@ -2,13 +2,6 @@
 QEMU README
 ===========
 
-.. note::
-
-   This is not upstream QEMU. It is an AI-written fork that emulates the
-   NXP e200 PowerPC cores and the DEVKIT-MPC5744P board, for software and
-   hardware in the loop (SIL/HIL) testing of automotive controllers. It
-   is never sent upstream. See ``README.e200``.
-
 QEMU is a generic and open source machine & userspace emulator and
 virtualizer.
 
