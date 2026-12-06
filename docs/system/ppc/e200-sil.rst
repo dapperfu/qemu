@@ -104,6 +104,10 @@ Requests
     The analog inputs: ``name``, ``net``, the ``bits`` of a result and the
     reference ``vref_mv``.
 
+``read_gpio``
+  The ``ack`` holds what the capabilities say of ``pin``: ``name``,
+  ``net``, the ``level`` now, and ``driven`` if the harness drives it.
+
 ``drive_gpio``
   Puts ``level``, 0 or 1, on ``pin``; ``null`` lets go of the pin. The pin
   is named by its name or by its net. Takes ``time_ns``; the ``ack`` of a
@@ -217,6 +221,34 @@ The analog inputs are the sixteen channels of ADC_1, ``ADC1_AN0`` to
 ``ADC1_AN15``; ``potentiometer`` is the net of ``ADC1_AN6``. The
 reference is the ``adc-vref-mv`` machine property. Its default of 3300 is
 an assumption: the board can supply the converter from 3.3 V or 5 V.
+
+Images, and the two ways to run them
+------------------------------------
+
+An ELF file is loaded with ``-kernel``. A raw image of the flash, as
+``objcopy -O binary`` writes it, starts at its lowest address, which for
+the usual linker scripts is the boot header at 0x00FA0000::
+
+  -device loader,file=firmware.bin,addr=0xFA0000,force-raw=on
+
+Without ``-icount`` virtual time is the time of the host: the firmware
+runs at the speed of the board as far as timers can tell, and a harness
+in real-time mode sees a LED that blinks at 1 Hz change every 500 ms,
+give or take what the host's scheduler adds. ``-icount shift=4,align=on``
+does the same with a clock that counts instructions.
+
+With ``-icount shift=4,sleep=off -S`` and the deterministic time mode the
+harness steps the firmware, and every event has the same time in every
+run. Time jumps over the stretches in which the CPU waits for an
+interrupt, so a second of an idle RTOS takes much less than a second.
+
+``scripts/e200_sil.py`` is a harness for the command line, and its
+``Bridge`` class a client for Python::
+
+  scripts/e200_sil.py --socket /tmp/sil.sock read led-red
+  scripts/e200_sil.py --socket /tmp/sil.sock watch --seconds 5
+  scripts/e200_sil.py --socket /tmp/sil.sock step 250ms
+  scripts/e200_sil.py --socket /tmp/sil.sock drive sw1 1
 
 The UARTs and CAN are not on the bridge. They have host interfaces of
 their own: ``-serial`` for LINFlexD_1 and LINFlexD_0, and the

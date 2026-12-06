@@ -206,6 +206,7 @@ static void test_errors(void)
                   "bad_session");
     harness_error(h, "\"op\":\"drive_gpio\",\"pin\":\"PZ9\",\"level\":1",
                   "unknown_pin");
+    harness_error(h, "\"op\":\"read_gpio\",\"pin\":\"PZ9\"", "unknown_pin");
     harness_error(h, "\"op\":\"drive_gpio\",\"pin\":\"PA0\",\"level\":2",
                   "bad_request");
     harness_error(h, "\"op\":\"drive_analog\",\"pin\":\"PA0\","
@@ -222,7 +223,7 @@ static void test_errors(void)
     g_assert_cmpstr(qdict_get_str(msg, "code"), ==, "late");
     g_assert_cmpint(qdict_get_int(msg, "time_ns"), ==, 1000);
     /* Every refusal is counted */
-    g_assert_cmpint(qdict_get_int(msg, "rejected"), ==, 11);
+    g_assert_cmpint(qdict_get_int(msg, "rejected"), ==, 12);
     qobject_unref(msg);
     harness_free(h);
 }
@@ -258,6 +259,13 @@ static void test_gpio(void)
     qtest_writeb(qts, GPDO(PC11), 1);
     harness_gpio_changed(h, "PC11", 1);
     g_assert_false(qtest_qom_get_bool(qts, "/machine", "led-red"));
+
+    /* The harness can ask for a level too, by pad or by net */
+    msg = harness_ack(h, "\"op\":\"read_gpio\",\"pin\":\"led-red\"");
+    g_assert_cmpstr(qdict_get_str(msg, "name"), ==, "PC11");
+    g_assert_cmpint(qdict_get_int(msg, "level"), ==, 1);
+    g_assert_false(qdict_haskey(msg, "driven"));
+    qobject_unref(msg);
 
     /* The pad wins against the harness, which is told */
     msg = harness_ack(h, "\"op\":\"drive_gpio\",\"pin\":\"PC11\",\"level\":0");

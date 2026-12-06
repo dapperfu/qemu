@@ -41,6 +41,7 @@
 #include "qobject/qnull.h"
 #include "qobject/qstring.h"
 #include "exec/icount.h"
+#include "hw/core/cpu.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-properties-system.h"
@@ -68,8 +69,8 @@ struct E200SILDeferred {
 };
 
 static const char * const sil_ops[] = {
-    "hello", "capabilities", "drive_gpio", "drive_analog", "advance_time",
-    "run_until", "reset",
+    "hello", "capabilities", "read_gpio", "drive_gpio", "drive_analog",
+    "advance_time", "run_until", "reset",
 };
 
 /* Known to the protocol, not done by this version of the bridge */
@@ -171,6 +172,18 @@ static QList *sil_str_list(const char * const *str, size_t n)
     return list;
 }
 
+static void sil_put_pin(QDict *msg, const E200SILPin *p)
+{
+    qdict_put_str(msg, "name", p->name);
+    if (p->net) {
+        qdict_put_str(msg, "net", p->net);
+    }
+    qdict_put_int(msg, "level", p->level);
+    if (p->driven >= 0) {
+        qdict_put_int(msg, "driven", p->driven);
+    }
+}
+
 static void sil_put_capabilities(E200SILState *s, QDict *msg)
 {
     QList *pins = qlist_new();
@@ -182,14 +195,7 @@ static void sil_put_capabilities(E200SILState *s, QDict *msg)
         E200SILPin *p = sil_pin(s, i);
         QDict *pin = qdict_new();
 
-        qdict_put_str(pin, "name", p->name);
-        if (p->net) {
-            qdict_put_str(pin, "net", p->net);
-        }
-        qdict_put_int(pin, "level", p->level);
-        if (p->driven >= 0) {
-            qdict_put_int(pin, "driven", p->driven);
-        }
+        sil_put_pin(pin, p);
         qlist_append(pins, pin);
     }
     for (i = 0; i < s->analogs->len; i++) {
@@ -410,27 +416,51 @@ static void sil_op_hello(E200SILState *s, const QDict *req, int64_t seq)
     sil_send(s, msg);
 }
 
-static void sil_op_drive_gpio(E200SILState *s, const QDict *req, int64_t seq)
+/*
+ * The pin that a request names, by its name or by its net. Returns false
+ * after sending the error if there is none.
+ */
+static bool sil_find_pin(E200SILState *s, const QDict *req, int64_t seq,
+                         unsigned *n)
 {
     const char *name = qdict_get_try_str(req, "pin");
+
+    if (!name) {
+        sil_error(s, seq, "bad_request", "the request names no pin");
+        return false;
+    }
+    for (*n = 0; *n < s->pins->len; (*n)++) {
+        E200SILPin *p = sil_pin(s, *n);
+
+        if (!strcmp(name, p->name) || (p->net && !strcmp(name, p->net))) {
+            return true;
+        }
+    }
+    sil_error(s, seq, "unknown_pin", "no pin \"%s\"", name);
+    return false;
+}
+
+static void sil_op_read_gpio(E200SILState *s, const QDict *req, int64_t seq)
+{
+    QDict *msg;
+    unsigned n;
+
+    if (!sil_find_pin(s, req, seq, &n)) {
+        return;
+    }
+    msg = sil_reply(s, "ack", seq);
+    sil_put_pin(msg, sil_pin(s, n));
+    sil_send(s, msg);
+}
+
+static void sil_op_drive_gpio(E200SILState *s, const QDict *req, int64_t seq)
+{
     QObject *value = qdict_get(req, "level");
     int64_t level, when;
     unsigned n;
     QDict *msg;
 
-    if (!name) {
-        sil_error(s, seq, "bad_request", "drive_gpio needs a pin");
-        return;
-    }
-    for (n = 0; n < s->pins->len; n++) {
-        E200SILPin *p = sil_pin(s, n);
-
-        if (!strcmp(name, p->name) || (p->net && !strcmp(name, p->net))) {
-            break;
-        }
-    }
-    if (n == s->pins->len) {
-        sil_error(s, seq, "unknown_pin", "no pin \"%s\"", name);
+    if (!sil_find_pin(s, req, seq, &n)) {
         return;
     }
     /* null lets go of the pin */
@@ -576,13 +606,22 @@ static void sil_op_run(E200SILState *s, const QDict *req, int64_t seq,
 
 static void sil_run_timer(void *opaque)
 {
+    CPUState *cpu;
+
     /*
      * vm_stop() waits for the timers of the virtual clock to be done, so
      * it is not for a timer of that clock: the main loop stops the machine
-     * instead. With -icount the timer runs in the CPU's thread, which
-     * leaves its loop at once, so no instruction runs past the time. The
-     * answer is sent once the machine has stopped: sil_vm_state().
+     * instead. Until it gets there no instruction may run, or the machine
+     * would stop past the time asked for. With -icount this timer runs in
+     * the CPU's thread while the CPU executes, and the CPU leaves its loop
+     * at once. While the CPU sleeps it runs in the main loop, where
+     * another timer for the same time, the tick of an RTOS for one, can
+     * wake the CPU up: so the CPUs are paused here.
+     * The answer is sent once the machine has stopped: sil_vm_state().
      */
+    CPU_FOREACH(cpu) {
+        cpu_pause(cpu);
+    }
     qemu_system_vmstop_request_prepare();
     qemu_system_vmstop_request(RUN_STATE_PAUSED);
     cpu_stop_current();
@@ -653,6 +692,8 @@ static void sil_handle_request(E200SILState *s, const QDict *req)
 
         sil_put_capabilities(s, msg);
         sil_send(s, msg);
+    } else if (!strcmp(op, "read_gpio")) {
+        sil_op_read_gpio(s, req, seq);
     } else if (!strcmp(op, "drive_gpio")) {
         sil_op_drive_gpio(s, req, seq);
     } else if (!strcmp(op, "drive_analog")) {
