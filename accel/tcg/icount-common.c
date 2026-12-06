@@ -304,6 +304,15 @@ void icount_start_warp_timer(void)
         return;
     }
 
+    /*
+     * A stop that was asked for from a vCPU thread or from a timer takes
+     * effect in the main loop. The machine is to stop at the time it was
+     * asked to, not at the next deadline.
+     */
+    if (qemu_vmstop_pending()) {
+        return;
+    }
+
     if (replay_mode != REPLAY_MODE_PLAY) {
         if (!all_cpu_threads_idle()) {
             return;

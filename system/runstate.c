@@ -287,6 +287,16 @@ bool qemu_vmstop_requested(RunState *r)
     return *r < RUN_STATE__MAX;
 }
 
+bool qemu_vmstop_pending(void)
+{
+    bool pending;
+
+    qemu_mutex_lock(&vmstop_lock);
+    pending = vmstop_requested < RUN_STATE__MAX;
+    qemu_mutex_unlock(&vmstop_lock);
+    return pending;
+}
+
 void qemu_system_vmstop_request_prepare(void)
 {
     qemu_mutex_lock(&vmstop_lock);
