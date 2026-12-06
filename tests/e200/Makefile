@@ -18,6 +18,15 @@
 # each CPU: the harness plays the buttons and the potentiometer and
 # checks the LEDs, and the two traces of the bridge have to be the same.
 #
+# `check-freertos` runs the Hello_World_FreeRTOS example of the
+# DEVKIT-MPC5744P examples (a VLE image for the e200z4251n3, ELF or BIN)
+# with freertos_leds.py: stepped under -icount, where the LEDs have to
+# change at their periods and a step ends on the nanosecond, and in real
+# time. The image is not
+# part of this tree:
+#   make -C tests/e200 check-freertos FREERTOS_IMAGE=/path/to/image
+# Without FREERTOS_IMAGE the target says so and passes.
+#
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 SRC_DIR := $(dir $(lastword $(MAKEFILE_LIST)))
@@ -122,8 +131,23 @@ check-sil: $(SIL_IMAGES:%=$(BUILD)/%.elf)
 	done; \
 	exit $$status
 
+FREERTOS_IMAGE ?=
+
+check-freertos:
+	@if [ -z "$(FREERTOS_IMAGE)" ]; then \
+	  echo "SKIP freertos_leds: FREERTOS_IMAGE is not set"; exit 0; fi; \
+	mkdir -p $(BUILD); status=0; \
+	for mode in stepped realtime; do \
+	  log=$(BUILD)/freertos_leds-$$mode.log; \
+	  if timeout $(TIMEOUT) python3 $(SRC_DIR)freertos_leds.py \
+	       --qemu $(QEMU) --mode $$mode $(FREERTOS_IMAGE) > $$log 2>&1; then \
+	    echo "PASS freertos_leds $$mode"; \
+	  else echo "FAIL freertos_leds $$mode"; cat $$log; status=1; fi; \
+	done; \
+	exit $$status
+
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all check check-devkit check-sil clean
+.PHONY: all check check-devkit check-sil check-freertos clean
 .SECONDARY:
