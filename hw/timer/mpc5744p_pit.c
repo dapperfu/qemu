@@ -75,9 +75,13 @@ static void pit_hit(void *opaque)
 {
     MPC5744PPITChannel *c = opaque;
 
+    /*
+     * The ptimer has reloaded already, with the limit that the last write
+     * of LDVAL left it, and counts from the time of this hit. Reloading
+     * it here would count from the time this function runs instead,
+     * which is later by however long the host took to get here.
+     */
     c->tflg |= TFLG_TIF;
-    /* The reload takes the LDVAL written since the last one */
-    ptimer_set_limit(c->timer, (uint64_t)c->ldval + 1, 1);
     pit_update_irq(c);
 }
 
@@ -135,6 +139,12 @@ static void pit_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
     switch (addr & 0xf) {
     case CH_LDVAL:
         c->ldval = val;
+        if (pit_running(c)) {
+            /* For the next reload: the count under way goes on */
+            ptimer_transaction_begin(c->timer);
+            ptimer_set_limit(c->timer, (uint64_t)c->ldval + 1, 0);
+            ptimer_transaction_commit(c->timer);
+        }
         break;
     case CH_TCTRL:
         was[0] = pit_running(c);
