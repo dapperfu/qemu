@@ -153,3 +153,31 @@ fail on the board.
 - A board-level USB model changes the machine's device tree. Machines
   that do not use it must not change, so the device is opt-in on
   `devkit-mpc5744p`.
+
+## Capture status (2026-12-06)
+
+O0 is partly done. A `usbmon` capture of `opensda verify` on bus 1,
+device 66, shows the following. The text is from the captures made on
+this host and does not yet cover the whole protocol.
+
+- Transfers: bulk OUT on 0x02 and bulk IN on 0x81, 256-byte URBs, of
+  which the frames are the first bytes. Control transfers on endpoint 0
+  come from the host driver and are not part of the protocol.
+- Host to device frames start `aa 55`, then a 16-bit big-endian length,
+  then the payload. Some frames start `bb 66` instead.
+- Device to host frames start `99 66`, then a 16-bit big-endian length,
+  then the payload. Responses to memory reads start `88 a5`.
+- The identification reply, to command `01 0b`, is
+  `P&E,3,51746E56,None,0,0,Jan ...` followed by the version string
+  `1.10`.
+- Most of the payloads are opaque here: `0f 69 ...`, `0f 65 ...`,
+  `0f 66 ...` and `0f 87 ...` commands carry target-side accesses, and
+  the replies carry data. Their meaning is not decoded yet.
+- The complete descriptor set is kept in the scratchpad of the session
+  that made the capture. It is 116 bytes, the device descriptor plus one
+  configuration of 98 bytes.
+
+The flash path (`vFlashWrite`, `vFlashDone`) is not captured. That needs
+a `opensda flash` run against the board. It was not run, because another
+session uses the same board (its `opensda-server` runs from the
+DEVKIT-MPC5744P examples worktree).
