@@ -180,6 +180,25 @@ const char *e200_board_pad_name(E200BoardState *s, int pad)
     return s->pad_ops.name ? s->pad_ops.name(s->pad_ops.opaque, pad) : "";
 }
 
+uint16_t e200_board_pad_lqfp(E200BoardState *s, int pad)
+{
+    return s->pad_ops.lqfp ? s->pad_ops.lqfp(s->pad_ops.opaque, pad) : 0;
+}
+
+const char *e200_board_pad_ball(E200BoardState *s, int pad)
+{
+    const char *ball;
+
+    if (!s->pad_ops.ball) {
+        return NULL;
+    }
+    ball = s->pad_ops.ball(s->pad_ops.opaque, pad);
+    if (!ball || !ball[0] || !strcmp(ball, "-")) {
+        return NULL;
+    }
+    return ball;
+}
+
 char *e200_board_pad_function(E200BoardState *s, int pad)
 {
     char buf[64] = "";
@@ -851,12 +870,30 @@ static void siul2_pad_function(void *opaque, int pad, char *buf, size_t len)
     }
 }
 
+static uint16_t siul2_pad_lqfp(void *opaque, int pad)
+{
+    MPC57xxPadInfo info;
+
+    mpc57xx_siul2_pad_info(opaque, pad, &info);
+    return info.pad ? info.pad->lqfp : 0;
+}
+
+static const char *siul2_pad_ball(void *opaque, int pad)
+{
+    MPC57xxPadInfo info;
+
+    mpc57xx_siul2_pad_info(opaque, pad, &info);
+    return info.pad ? info.pad->ball : NULL;
+}
+
 void e200_board_init_siul2(E200BoardState *s, const E200BoardDesc *desc,
                            MPC57xxSIUL2State *siul2)
 {
     E200BoardPadOps ops = {
         .name = siul2_pad_name,
         .function = siul2_pad_function,
+        .lqfp = siul2_pad_lqfp,
+        .ball = siul2_pad_ball,
         .opaque = siul2,
     };
 

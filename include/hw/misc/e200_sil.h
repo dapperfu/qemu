@@ -57,6 +57,44 @@ typedef enum {
     E200_SIL_LOCKSTEP,      /* the machine runs between sync boundaries */
 } E200SILMode;
 
+typedef enum {
+    E200_SIL_DISCONNECT_RELEASE,    /* default: unplug the plant */
+    E200_SIL_DISCONNECT_HOLD,       /* leave drives and faults as they are */
+} E200SILDisconnect;
+
+typedef enum {
+    E200_SIL_WAVE_NONE,
+    E200_SIL_WAVE_SQUARE,
+    E200_SIL_WAVE_SINE,
+    E200_SIL_WAVE_TRIANGLE,
+    E200_SIL_WAVE_SAWTOOTH,
+    E200_SIL_WAVE_RAMP,
+} E200SILWaveShape;
+
+/*
+ * One compact waveform the virtual timer plays. A long free-running
+ * square or sine does not fill the deferred DRIVE queue.
+ */
+typedef struct E200SILWave {
+    bool active;
+    int net;
+    E200SILWaveShape shape;
+    int64_t start_ns;
+    int64_t period_ns;
+    int64_t high_ns;        /* square */
+    int64_t step_ns;
+    int64_t offset_uv;
+    int64_t amplitude_uv;
+    int64_t from_uv;        /* ramp */
+    int64_t to_uv;
+    int64_t duration_ns;    /* ramp */
+    uint64_t count;         /* periods, or steps for ramp */
+    uint64_t index;         /* periods or steps done */
+    bool release;           /* release the net when the wave ends */
+    bool level;             /* last square level */
+    bool started;           /* first sample at start_ns has been applied */
+} E200SILWave;
+
 struct E200SILState {
     SysBusDevice parent_obj;
 
@@ -80,6 +118,7 @@ struct E200SILState {
     uint32_t rejected;
 
     E200SILMode mode;
+    E200SILDisconnect on_disconnect;
     bool batch;
     int64_t quantum_ns;
     GArray *batched;        /* QDict * of the edges since the last SYNC */
@@ -89,6 +128,10 @@ struct E200SILState {
     QTAILQ_HEAD(, E200SILDeferred) deferred;
     unsigned num_deferred;
     QEMUTimer deferred_timer;
+
+    /* Compact WAVE schedules, one per net that has a wave */
+    E200SILWave *waves;     /* by net */
+    QEMUTimer wave_timer;
 
     /* Lockstep */
     bool running;           /* between CONTINUE and the next boundary */

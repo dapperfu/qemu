@@ -201,6 +201,12 @@ typedef struct E200BoardPadOps {
     const char *(*name)(void *opaque, int pad);
     /* The function its MSCR selects, "GPIO[43] (SIUL2)" or "reserved" */
     void (*function)(void *opaque, int pad, char *buf, size_t len);
+    /*
+     * Package pin of the primary LQFP (0 if unbonded) and the BGA ball
+     * name ("-" or NULL if none). Either callback may be NULL.
+     */
+    uint16_t (*lqfp)(void *opaque, int pad);
+    const char *(*ball)(void *opaque, int pad);
     void *opaque;
 } E200BoardPadOps;
 
@@ -267,6 +273,10 @@ const char *e200_board_net_name(E200BoardState *s, int net);
 char *e200_board_net_conns(E200BoardState *s, int net);
 char *e200_board_pad_function(E200BoardState *s, int pad);
 const char *e200_board_pad_name(E200BoardState *s, int pad);
+/* LQFP package pin, 0 if the pad is not bonded there or unknown */
+uint16_t e200_board_pad_lqfp(E200BoardState *s, int pad);
+/* BGA ball name, or NULL when unknown / unbonded */
+const char *e200_board_pad_ball(E200BoardState *s, int pad);
 
 /* Inputs */
 void e200_board_set_rail(E200BoardState *s, int net, int64_t uv);

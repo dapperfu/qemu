@@ -144,9 +144,12 @@ Messages of the harness
   ``soc``, ``map_hash`` (the first 16 hex digits of the SHA-256 of the
   board's netlist TSV; strict mode requires it). ``mode`` is ``free`` or
   ``lockstep``, ``quantum_ns`` the step of lockstep (1 ms by default),
-  ``observe`` is ``events`` or ``batch`` (lockstep only). A HELLO that
-  does not fit is refused with ``version_mismatch``, ``board_mismatch``
-  or ``map_mismatch`` and has no effect. QEMU answers READY.
+  ``observe`` is ``events`` or ``batch`` (lockstep only).
+  ``on_disconnect`` is ``release`` (default: let go of every drive and
+  fault when the harness goes away) or ``hold`` (keep the last stimuli).
+  A HELLO that does not fit is refused with ``version_mismatch``,
+  ``board_mismatch`` or ``map_mismatch`` and has no effect. QEMU answers
+  READY.
 
 ``RESET``
   At once (at a boundary in lockstep): QEMU lets go of everything the
@@ -175,10 +178,21 @@ Messages of the harness
   Lockstep: ``ref`` is the ``seq`` of the last SYNC; the machine runs to
   ``until`` (default: the last boundary plus the quantum) and stops.
 
+``WAVE``
+  A compact waveform the virtual timer plays on a net or connector pin,
+  so a long free-running signal does not fill the deferred ``DRIVE``
+  queue. ``shape`` is ``square`` (``period_ns``, ``high_ns``, ``count``),
+  ``sine`` / ``triangle`` / ``sawtooth`` (``period_ns``, ``step_ns``,
+  ``offset_uv``, ``amplitude_uv``, ``count``) or ``ramp`` (``from_uv``,
+  ``to_uv``, ``duration_ns``, ``step_ns``). ``release`` true lets go of
+  the net when the wave ends. ``t`` schedules the start. ACK, with
+  ``scheduled`` when ``t`` is still to come.
+
 ``PWM_CONFIG``
   Known to the protocol and refused as ``unsupported``: no timer or PWM
-  output is modelled at the pins yet (FlexPWM, eTimer, eMIOS). A PWM
+  *output* is modelled at the pins yet (FlexPWM, eTimer, eMIOS). A PWM
   driven by the firmware on a GPIO shows as the OBSERVE edges of the pin.
+  An external PWM from the harness uses ``WAVE`` ``square``.
 
 Messages of QEMU
 ----------------
@@ -186,10 +200,12 @@ Messages of QEMU
 ``READY``
   ``session``, ``soc``, ``board``, ``rev``, ``source`` (the schematic),
   ``map_hash``, ``codec``, ``mode``, ``quantum_ns``, ``strict``,
-  ``timebase`` (``unit`` ns, ``clock`` virtual, ``icount``,
-  ``ns_per_insn``), ``io_mv``, ``max_line``, ``max_deferred``,
-  ``features``, ``unsupported`` (with the reason), ``conns`` (every
-  connector pin with its role and net), ``nets``, ``parts``.
+  ``on_disconnect``, ``timebase`` (``unit`` ns, ``clock`` virtual,
+  ``icount``, ``ns_per_insn``), ``io_mv``, ``max_line``,
+  ``max_deferred``, ``features``, ``unsupported`` (with the reason),
+  ``conns`` (every connector pin with its role and net), ``nets``,
+  ``parts``, ``pads`` (each pad with ``pad``, ``net``, and when bonded
+  ``lqfp`` and ``ball`` from the SIUL2 pin table).
 
 ``RESET_DONE``
   ``cause`` ``harness`` (``ref`` the RESET) or ``machine`` (a watchdog,
@@ -324,6 +340,15 @@ command line, with a stimulus runner and a machine-readable log::
   scripts/e200_sil.py --socket /tmp/sil.sock drive part:SW1 1
   scripts/e200_sil.py --socket /tmp/sil.sock --nets \
       plans/devkit-mpc5744p-nets.tsv run stimulus.json --log run.jsonl
+
+``tools/qemu-sil`` is the Rust laboratory CLI and libraries for the same
+protocol. Meson does not build it. From the source tree::
+
+  make qemu-sil
+  make check-qemu-sil
+
+  tools/qemu-sil/target/release/qemu-sil --socket /tmp/sil.sock pin list
+  tools/qemu-sil/target/release/qemu-sil --socket /tmp/sil.sock pin set PA3 high
 
 ``tests/e200/sil_harness.py`` runs a firmware end to end in strict
 lockstep (``make -C tests/e200 check-sil``), twice, and compares the logs.

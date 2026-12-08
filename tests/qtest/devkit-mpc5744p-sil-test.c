@@ -307,12 +307,32 @@ static void test_hello(void)
     g_assert_cmpstr(qdict_get_str(msg, "soc"), ==, "MPC5744P");
     g_assert_cmpstr(qdict_get_str(msg, "map_hash"), ==, h->hash);
     g_assert_cmpstr(qdict_get_str(msg, "mode"), ==, "free");
+    g_assert_cmpstr(qdict_get_str(msg, "on_disconnect"), ==, "release");
     g_assert_cmpstr(qdict_get_str(qdict_get_qdict(msg, "timebase"), "unit"),
                     ==, "ns");
     g_assert_cmpint(qdict_get_int(msg, "max_line"), ==, 65536);
     /* J1 to J6 and the two connectors of the SBC: 116 pins */
     conns = qdict_get_qlist(msg, "conns");
     g_assert_cmpint(qlist_size(conns), ==, 116);
+    /* Pads carry the SIUL2 LQFP pin so pin:N resolves from READY */
+    {
+        QList *pads = qdict_get_qlist(msg, "pads");
+        QDict *pad;
+        bool found = false;
+        QListEntry *e;
+
+        g_assert_cmpint(qlist_size(pads), >, 0);
+        QLIST_FOREACH_ENTRY(pads, e) {
+            pad = qobject_to(QDict, qlist_entry_obj(e));
+            if (!strcmp(qdict_get_str(pad, "pad"), "PA3")) {
+                g_assert_cmpint(qdict_get_int(pad, "lqfp"), ==, 92);
+                g_assert_cmpstr(qdict_get_str(pad, "net"), ==, "PA3");
+                found = true;
+                break;
+            }
+        }
+        g_assert_true(found);
+    }
     qobject_unref(msg);
     harness_free(h);
 }
@@ -592,6 +612,66 @@ static void test_analog(void)
     harness_free(h);
 }
 
+static void test_wave(void)
+{
+    Harness *h = harness_new("");
+    QTestState *qts = h->qts;
+    QDict *msg;
+
+    harness_ready(h, "");
+    qtest_writel(qts, MSCR(PA3), MSCR_IBE);
+
+    /* 1 kHz, 25% duty, two periods: high 250 us, low 750 us */
+    qobject_unref(harness_reply(h, "ACK", "\"type\":\"WAVE\","
+                                "\"id\":\"J1-2\",\"shape\":\"square\","
+                                "\"period_ns\":1000000,\"high_ns\":250000,"
+                                "\"count\":2,\"release\":true"));
+    msg = harness_observe(h, "net:PA3");
+    g_assert_cmpstr(qdict_get_str(msg, "value"), ==, "high");
+    qobject_unref(msg);
+    qtest_clock_step(qts, 250000);
+    msg = harness_observe(h, "net:PA3");
+    g_assert_cmpstr(qdict_get_str(msg, "value"), ==, "low");
+    qobject_unref(msg);
+    qtest_clock_step(qts, 750000);
+    msg = harness_observe(h, "net:PA3");
+    g_assert_cmpstr(qdict_get_str(msg, "value"), ==, "high");
+    qobject_unref(msg);
+    qtest_clock_step(qts, 250000);
+    msg = harness_observe(h, "net:PA3");
+    g_assert_cmpstr(qdict_get_str(msg, "value"), ==, "low");
+    qobject_unref(msg);
+    qtest_clock_step(qts, 750000);
+    msg = harness_observe(h, "net:PA3");
+    g_assert_cmpstr(qdict_get_str(msg, "value"), ==, "float");
+    qobject_unref(msg);
+    harness_free(h);
+}
+
+static void test_disconnect_hold(void)
+{
+    Harness *h = harness_new("");
+    QTestState *qts = h->qts;
+    QDict *msg;
+
+    msg = harness_hello(h, ",\"on_disconnect\":\"hold\"");
+    g_assert_cmpstr(qdict_get_str(msg, "on_disconnect"), ==, "hold");
+    qobject_unref(msg);
+    qtest_writel(qts, MSCR(PA3), MSCR_IBE);
+    qobject_unref(harness_reply(h, "ACK", "\"type\":\"DRIVE\","
+                                "\"id\":\"J1-2\",\"value\":1"));
+    qobject_unref(harness_observe(h, "net:PA3"));
+    close(h->fd);
+    harness_connect(h);
+    msg = harness_hello(h, ",\"on_disconnect\":\"hold\"");
+    qobject_unref(msg);
+    msg = harness_reply(h, "SAMPLE_RESULT", "\"type\":\"SAMPLE\","
+                        "\"id\":\"J1-2\"");
+    g_assert_cmpstr(qdict_get_str(msg, "value"), ==, "high");
+    qobject_unref(msg);
+    harness_free(h);
+}
+
 static void test_lockstep(void)
 {
     Harness *h = harness_new("");
@@ -757,6 +837,9 @@ int main(int argc, char **argv)
     qtest_add_func("/devkit-mpc5744p-sil/faults", test_faults);
     qtest_add_func("/devkit-mpc5744p-sil/parts", test_parts);
     qtest_add_func("/devkit-mpc5744p-sil/analog", test_analog);
+    qtest_add_func("/devkit-mpc5744p-sil/wave", test_wave);
+    qtest_add_func("/devkit-mpc5744p-sil/disconnect-hold",
+                   test_disconnect_hold);
     qtest_add_func("/devkit-mpc5744p-sil/lockstep", test_lockstep);
     qtest_add_func("/devkit-mpc5744p-sil/batch", test_batch);
     qtest_add_func("/devkit-mpc5744p-sil/strict", test_strict);

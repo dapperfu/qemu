@@ -40,6 +40,7 @@
 #include "qemu/module.h"
 #include "qemu/uuid.h"
 #include "qapi/error.h"
+#include <math.h>
 #include "qobject/qdict.h"
 #include "qobject/qjson.h"
 #include "qobject/qlist.h"
@@ -89,7 +90,7 @@ struct E200SILDeferred {
 
 static const char * const sil_features[] = {
     "drive", "sample", "fault", "reset", "lockstep", "free", "edge_batch",
-    "diag",
+    "diag", "wave", "on_disconnect", "pads",
 };
 
 static void sil_frame(E200SILState *s, QDict *req, const char *error);
@@ -816,6 +817,7 @@ static void sil_put_signals(E200SILState *s, QDict *msg)
         [E200_BOARD_CONN_UNRESOLVED] = "unresolved",
     };
     QList *conns = qlist_new(), *nets = qlist_new(), *parts = qlist_new();
+    QList *pads = qlist_new();
     int i;
 
     for (i = 0; i < d->num_conns; i++) {
@@ -830,6 +832,22 @@ static void sil_put_signals(E200SILState *s, QDict *msg)
     }
     for (i = 0; i < d->num_nets; i++) {
         qlist_append_str(nets, d->nets[i].name);
+        if (d->nets[i].pad >= 0) {
+            QDict *p = qdict_new();
+            uint16_t lqfp = e200_board_pad_lqfp(s->board, d->nets[i].pad);
+            const char *ball = e200_board_pad_ball(s->board, d->nets[i].pad);
+
+            qdict_put_str(p, "pad", e200_board_pad_name(s->board,
+                                                        d->nets[i].pad));
+            qdict_put_str(p, "net", d->nets[i].name);
+            if (lqfp) {
+                qdict_put_int(p, "lqfp", lqfp);
+            }
+            if (ball) {
+                qdict_put_str(p, "ball", ball);
+            }
+            qlist_append(pads, p);
+        }
     }
     for (i = 0; i < d->num_buttons; i++) {
         QDict *p = qdict_new();
@@ -859,6 +877,7 @@ static void sil_put_signals(E200SILState *s, QDict *msg)
     qdict_put(msg, "conns", conns);
     qdict_put(msg, "nets", nets);
     qdict_put(msg, "parts", parts);
+    qdict_put(msg, "pads", pads);
 }
 
 static void sil_send_sync(E200SILState *s, const char *stopped)
@@ -902,6 +921,20 @@ static void sil_sync_timeout(void *opaque)
               s->sync_timeout_ms);
 }
 
+static void sil_stop_waves(E200SILState *s)
+{
+    const E200BoardDesc *d = s->board->desc;
+    int i;
+
+    if (!s->waves) {
+        return;
+    }
+    for (i = 0; i < d->num_nets; i++) {
+        s->waves[i].active = false;
+    }
+    timer_del(&s->wave_timer);
+}
+
 static void sil_release_plant(E200SILState *s)
 {
     const E200BoardDesc *d = s->board->desc;
@@ -916,6 +949,7 @@ static void sil_release_plant(E200SILState *s)
     }
     s->num_deferred = 0;
     timer_del(&s->deferred_timer);
+    sil_stop_waves(s);
     for (i = 0; i < d->num_nets; i++) {
         if (s->board->ext[i].kind != E200_BOARD_DRIVE_NONE) {
             e200_board_drive(s->board, i, &none);
@@ -995,6 +1029,20 @@ static void sil_op_hello(E200SILState *s, const QDict *req, int64_t seq)
                   "so batch needs lockstep");
         return;
     }
+    str = qdict_get_try_str(req, "on_disconnect");
+    if (str) {
+        if (!strcmp(str, "release")) {
+            s->on_disconnect = E200_SIL_DISCONNECT_RELEASE;
+        } else if (!strcmp(str, "hold")) {
+            s->on_disconnect = E200_SIL_DISCONNECT_HOLD;
+        } else {
+            sil_error(s, seq, "bad_request",
+                      "on_disconnect is release or hold");
+            return;
+        }
+    } else {
+        s->on_disconnect = E200_SIL_DISCONNECT_RELEASE;
+    }
 
     s->mode = strcmp(mode, "lockstep") ? E200_SIL_FREE : E200_SIL_LOCKSTEP;
     s->quantum_ns = quantum;
@@ -1017,6 +1065,9 @@ static void sil_op_hello(E200SILState *s, const QDict *req, int64_t seq)
     qdict_put_int(msg, "quantum_ns", quantum);
     qdict_put_bool(msg, "strict", s->strict);
     qdict_put_str(msg, "observe", s->batch ? "batch" : "events");
+    qdict_put_str(msg, "on_disconnect",
+                  s->on_disconnect == E200_SIL_DISCONNECT_HOLD ?
+                  "hold" : "release");
     tb = qdict_new();
     qdict_put_str(tb, "unit", "ns");
     qdict_put_str(tb, "clock", "virtual");
@@ -1036,7 +1087,8 @@ static void sil_op_hello(E200SILState *s, const QDict *req, int64_t seq)
 
         qdict_put_str(u, "type", "PWM_CONFIG");
         qdict_put_str(u, "reason", "no timer or PWM output is modelled at "
-                      "the pins yet; use the edge OBSERVE events of a GPIO");
+                      "the pins yet; use the edge OBSERVE events of a GPIO "
+                      "or a WAVE square from the harness");
         qlist_append(unsupported, u);
     }
     qdict_put(msg, "unsupported", unsupported);
@@ -1049,6 +1101,324 @@ static void sil_op_hello(E200SILState *s, const QDict *req, int64_t seq)
     } else if (!runstate_is_running() && runstate_check(RUN_STATE_PRELAUNCH)) {
         vm_start();
     }
+}
+
+static int64_t sil_wave_sample_uv(const E200SILWave *w, int64_t phase_ns)
+{
+    double angle, tri, saw;
+
+    switch (w->shape) {
+    case E200_SIL_WAVE_SINE:
+        angle = 2.0 * M_PI * (double)phase_ns / (double)w->period_ns;
+        return w->offset_uv + llrint(w->amplitude_uv * sin(angle));
+    case E200_SIL_WAVE_TRIANGLE:
+        if (phase_ns <= w->period_ns / 2) {
+            tri = w->period_ns / 2
+                ? -1.0 + 2.0 * (double)phase_ns / (double)(w->period_ns / 2)
+                : 0.0;
+        } else {
+            tri = w->period_ns / 2
+                ? 1.0 - 2.0 * (double)(phase_ns - w->period_ns / 2)
+                      / (double)(w->period_ns / 2)
+                : 0.0;
+        }
+        return w->offset_uv + llrint(w->amplitude_uv * tri);
+    case E200_SIL_WAVE_SAWTOOTH:
+        saw = w->period_ns
+            ? -1.0 + 2.0 * (double)phase_ns / (double)w->period_ns
+            : 0.0;
+        return w->offset_uv + llrint(w->amplitude_uv * saw);
+    case E200_SIL_WAVE_RAMP:
+        if (w->duration_ns <= 0) {
+            return w->to_uv;
+        }
+        return w->from_uv
+            + (w->to_uv - w->from_uv) * phase_ns / w->duration_ns;
+    default:
+        return 0;
+    }
+}
+
+static void sil_wave_apply(E200SILState *s, E200SILWave *w, int64_t now)
+{
+    E200BoardDrive drv = { 0 };
+    int64_t phase;
+
+    if (w->shape == E200_SIL_WAVE_SQUARE) {
+        drv.kind = E200_BOARD_DRIVE_STRONG;
+        drv.value = w->level ? 1 : 0;
+        e200_board_drive(s->board, w->net, &drv);
+        return;
+    }
+    if (w->shape == E200_SIL_WAVE_RAMP) {
+        phase = now - w->start_ns;
+        if (phase < 0) {
+            phase = 0;
+        }
+        if (phase > w->duration_ns) {
+            phase = w->duration_ns;
+        }
+    } else {
+        phase = (now - w->start_ns) % w->period_ns;
+        if (phase < 0) {
+            phase += w->period_ns;
+        }
+    }
+    drv.kind = E200_BOARD_DRIVE_ANALOG;
+    drv.uv = sil_wave_sample_uv(w, phase);
+    e200_board_drive(s->board, w->net, &drv);
+}
+
+static void sil_wave_rearm(E200SILState *s)
+{
+    const E200BoardDesc *d = s->board->desc;
+    int64_t now = sil_now();
+    int64_t next = -1;
+    int i;
+
+    for (i = 0; i < d->num_nets; i++) {
+        E200SILWave *w = &s->waves[i];
+        int64_t t;
+
+        if (!w->active) {
+            continue;
+        }
+        if (now < w->start_ns) {
+            t = w->start_ns;
+        } else if (w->shape == E200_SIL_WAVE_SQUARE) {
+            int64_t in_period = (now - w->start_ns) % w->period_ns;
+
+            if (in_period < 0) {
+                in_period += w->period_ns;
+            }
+            if (w->high_ns == 0 || w->high_ns == w->period_ns) {
+                t = w->start_ns + (w->index + 1) * w->period_ns;
+            } else if (w->level) {
+                t = now + (w->high_ns - in_period);
+            } else {
+                t = now + (w->period_ns - in_period);
+            }
+        } else {
+            t = w->start_ns + (w->index + 1) * w->step_ns;
+        }
+        if (t <= now) {
+            t = now + 1;
+        }
+        if (next < 0 || t < next) {
+            next = t;
+        }
+    }
+    if (next >= 0) {
+        timer_mod_ns(&s->wave_timer, next);
+    } else {
+        timer_del(&s->wave_timer);
+    }
+}
+
+static void sil_wave_timer(void *opaque)
+{
+    E200SILState *s = opaque;
+    const E200BoardDesc *d = s->board->desc;
+    int64_t now = sil_now();
+    int i;
+
+    for (i = 0; i < d->num_nets; i++) {
+        E200SILWave *w = &s->waves[i];
+        int64_t due;
+
+        if (!w->active) {
+            continue;
+        }
+        if (now < w->start_ns) {
+            continue;
+        }
+        if (w->shape == E200_SIL_WAVE_SQUARE) {
+            int64_t elapsed = now - w->start_ns;
+            uint64_t periods = elapsed / w->period_ns;
+            int64_t in = elapsed % w->period_ns;
+            bool high;
+
+            if (periods >= w->count) {
+                w->active = false;
+                if (w->release) {
+                    E200BoardDrive none = { .kind = E200_BOARD_DRIVE_NONE };
+
+                    e200_board_drive(s->board, w->net, &none);
+                }
+                continue;
+            }
+            if (w->high_ns == 0) {
+                high = false;
+            } else if (w->high_ns >= w->period_ns) {
+                high = true;
+            } else {
+                high = in < w->high_ns;
+            }
+            if (!w->started || high != w->level || periods != w->index) {
+                w->level = high;
+                w->index = periods;
+                w->started = true;
+                sil_wave_apply(s, w, now);
+            }
+            continue;
+        }
+
+        if (w->shape == E200_SIL_WAVE_RAMP) {
+            due = w->start_ns + w->index * w->step_ns;
+            if (now < due) {
+                continue;
+            }
+            while (w->active && now >= w->start_ns + w->index * w->step_ns) {
+                if (w->index * w->step_ns > w->duration_ns) {
+                    w->active = false;
+                    if (w->release) {
+                        E200BoardDrive none = { .kind = E200_BOARD_DRIVE_NONE };
+
+                        e200_board_drive(s->board, w->net, &none);
+                    }
+                    break;
+                }
+                sil_wave_apply(s, w, w->start_ns + w->index * w->step_ns);
+                w->index++;
+            }
+            continue;
+        }
+
+        due = w->start_ns + w->index * w->step_ns;
+        if (now < due) {
+            continue;
+        }
+        while (w->active && now >= w->start_ns + w->index * w->step_ns) {
+            uint64_t steps_per = w->period_ns / w->step_ns;
+            uint64_t total = steps_per * w->count;
+
+            if (w->index >= total) {
+                w->active = false;
+                if (w->release) {
+                    E200BoardDrive none = { .kind = E200_BOARD_DRIVE_NONE };
+
+                    e200_board_drive(s->board, w->net, &none);
+                }
+                break;
+            }
+            sil_wave_apply(s, w, w->start_ns + w->index * w->step_ns);
+            w->index++;
+        }
+    }
+    sil_wave_rearm(s);
+}
+
+static void sil_op_wave(E200SILState *s, const QDict *req, int64_t seq)
+{
+    const char *shape;
+    Signal sig;
+    E200SILWave wave = { 0 };
+    int64_t t, period, high, step, offset, amp, from, to, duration, count;
+    bool release = false;
+
+    if (!sil_find(s, req, seq, &sig)) {
+        return;
+    }
+    if (sig.kind == SIG_PAD || sig.kind == SIG_LED || sig.kind == SIG_BUTTON
+        || sig.kind == SIG_POT) {
+        sil_error(s, seq, "not_drivable", "WAVE drives a board net or "
+                  "connector pin");
+        return;
+    }
+    if (sig.kind == SIG_CONN &&
+        s->board->desc->conns[sig.index].role != E200_BOARD_CONN_SIGNAL) {
+        sil_error(s, seq, "not_drivable", "%s is not a signal pin",
+                  qdict_get_str(req, "id"));
+        return;
+    }
+    if (!sil_when(s, req, seq, &t)) {
+        return;
+    }
+    shape = qdict_get_try_str(req, "shape");
+    if (!shape) {
+        sil_error(s, seq, "bad_request", "WAVE needs shape");
+        return;
+    }
+    if (qdict_haskey(req, "release")) {
+        release = qdict_get_bool(req, "release");
+    }
+    wave.net = sig.net;
+    wave.release = release;
+    wave.start_ns = t < 0 ? sil_now() : t;
+    wave.active = true;
+
+    if (!strcmp(shape, "square")) {
+        if (!sil_get_int(req, "period_ns", &period) || period <= 0
+            || !sil_get_int(req, "high_ns", &high) || high < 0
+            || high > period
+            || !sil_get_int(req, "count", &count) || count <= 0) {
+            sil_error(s, seq, "bad_request",
+                      "square needs period_ns, high_ns and count > 0");
+            return;
+        }
+        wave.shape = E200_SIL_WAVE_SQUARE;
+        wave.period_ns = period;
+        wave.high_ns = high;
+        wave.count = count;
+        wave.level = high > 0;
+    } else if (!strcmp(shape, "sine") || !strcmp(shape, "triangle")
+               || !strcmp(shape, "sawtooth")) {
+        if (!sil_get_int(req, "period_ns", &period) || period <= 0
+            || !sil_get_int(req, "step_ns", &step) || step <= 0
+            || step > period
+            || !sil_get_int(req, "offset_uv", &offset)
+            || !sil_get_int(req, "amplitude_uv", &amp)
+            || !sil_get_int(req, "count", &count) || count <= 0) {
+            sil_error(s, seq, "bad_request",
+                      "%s needs period_ns, step_ns, offset_uv, "
+                      "amplitude_uv and count", shape);
+            return;
+        }
+        if (!strcmp(shape, "sine")) {
+            wave.shape = E200_SIL_WAVE_SINE;
+        } else if (!strcmp(shape, "triangle")) {
+            wave.shape = E200_SIL_WAVE_TRIANGLE;
+        } else {
+            wave.shape = E200_SIL_WAVE_SAWTOOTH;
+        }
+        wave.period_ns = period;
+        wave.step_ns = step;
+        wave.offset_uv = offset;
+        wave.amplitude_uv = amp;
+        wave.count = count;
+    } else if (!strcmp(shape, "ramp")) {
+        if (!sil_get_int(req, "from_uv", &from)
+            || !sil_get_int(req, "to_uv", &to)
+            || !sil_get_int(req, "duration_ns", &duration) || duration <= 0
+            || !sil_get_int(req, "step_ns", &step) || step <= 0) {
+            sil_error(s, seq, "bad_request",
+                      "ramp needs from_uv, to_uv, duration_ns and step_ns");
+            return;
+        }
+        wave.shape = E200_SIL_WAVE_RAMP;
+        wave.from_uv = from;
+        wave.to_uv = to;
+        wave.duration_ns = duration;
+        wave.step_ns = step;
+        wave.count = duration / step + 1;
+    } else {
+        sil_error(s, seq, "bad_request",
+                  "shape is square, sine, triangle, sawtooth or ramp");
+        return;
+    }
+
+    s->waves[sig.net] = wave;
+    if (t < 0 || t <= sil_now()) {
+        s->waves[sig.net].started = true;
+        sil_wave_apply(s, &s->waves[sig.net], sil_now());
+        sil_send(s, sil_reply(s, "ACK", seq));
+    } else {
+        QDict *msg = sil_reply(s, "ACK", seq);
+
+        qdict_put_bool(msg, "scheduled", true);
+        sil_send(s, msg);
+    }
+    sil_wave_rearm(s);
 }
 
 static void sil_op_reset(E200SILState *s, const QDict *req, int64_t seq)
@@ -1194,6 +1564,8 @@ static void sil_frame(E200SILState *s, QDict *req, const char *error)
         sil_op_reset(s, req, seq);
     } else if (!strcmp(type, "CONTINUE")) {
         sil_op_continue(s, req, seq);
+    } else if (!strcmp(type, "WAVE")) {
+        sil_op_wave(s, req, seq);
     } else if (!strcmp(type, "PWM_CONFIG") || !strcmp(type, "EDGE_BATCH")) {
         sil_error(s, seq, "unsupported", "%s comes from QEMU; PWM_CONFIG "
                   "needs a timer output model, which this QEMU has not",
@@ -1237,9 +1609,10 @@ static void sil_event(void *opaque, QEMUChrEvent event)
         s->ready = false;
         timer_del(&s->sync_timeout);
         /*
-         * Unplugging the harness lets go of everything it put on the
-         * board. A machine in lockstep or strict mode stays stopped
-         * until a harness says HELLO again.
+         * Unplugging the harness: by default let go of everything it put
+         * on the board. HELLO on_disconnect=hold keeps the drives. A
+         * machine in lockstep or strict mode stays stopped until a
+         * harness says HELLO again.
          */
         if (s->running) {
             s->running = false;
@@ -1249,7 +1622,21 @@ static void sil_event(void *opaque, QEMUChrEvent event)
             runstate_is_running()) {
             vm_stop(RUN_STATE_PAUSED);
         }
-        sil_release_plant(s);
+        if (s->on_disconnect == E200_SIL_DISCONNECT_HOLD) {
+            /* Drop deferred requests and stop waves; keep net drives. */
+            E200SILDeferred *q, *next;
+
+            QTAILQ_FOREACH_SAFE(q, &s->deferred, next, next) {
+                QTAILQ_REMOVE(&s->deferred, q, next);
+                qobject_unref(q->req);
+                g_free(q);
+            }
+            s->num_deferred = 0;
+            timer_del(&s->deferred_timer);
+            sil_stop_waves(s);
+        } else {
+            sil_release_plant(s);
+        }
         break;
     default:
         break;
@@ -1297,10 +1684,12 @@ static void sil_realize(DeviceState *dev, Error **errp)
         return;
     }
     s->leds = g_new0(bool, MAX(s->board->desc->num_leds, 1));
+    s->waves = g_new0(E200SILWave, MAX(s->board->desc->num_nets, 1));
     e200_board_add_observer(s->board, sil_board_event, s);
     e200_board_add_observer(s->board, sil_led_event, s);
     timer_init_ns(&s->deferred_timer, QEMU_CLOCK_VIRTUAL, sil_deferred_timer,
                   s);
+    timer_init_ns(&s->wave_timer, QEMU_CLOCK_VIRTUAL, sil_wave_timer, s);
     timer_init_ns(&s->run_timer, QEMU_CLOCK_VIRTUAL, sil_run_timer, s);
     timer_init_ms(&s->sync_timeout, QEMU_CLOCK_REALTIME, sil_sync_timeout, s);
     s->vmstate = qemu_add_vm_change_state_handler(sil_vm_state, s);
@@ -1322,6 +1711,7 @@ static void sil_init(Object *obj)
     s->session = g_strdup("");
     s->last_seq = -1;
     s->sync_seq = -1;
+    s->on_disconnect = E200_SIL_DISCONNECT_RELEASE;
     s->batched = g_array_new(false, false, sizeof(QDict *));
     QTAILQ_INIT(&s->deferred);
 }
