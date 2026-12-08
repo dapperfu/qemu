@@ -238,24 +238,38 @@ def c_table(rows, pads, digest):
            '',
            '/*',
            ' * The pads that exist: the pin in the 144LQFP package, 0 if the',
-           ' * pad is on the 257MAPBGA only, and the ball there',
+           ' * pad is on the 257MAPBGA only, the ball there, and whether the',
+           ' * pad is input only (its SSS 0000 function is a GPI)',
            ' */',
-           'static const MPC5744PPad mpc5744p_pads[] = {']
+           'static const MPC57xxPad mpc5744p_pads[] = {']
     for p in sorted(pads.values(), key=lambda p: p['mscr']):
-        out.append('    { %3d, "%s", %3d, "%s" },' % (
-            p['mscr'], p['name'], int(p['lqfp144'] or 0), p['bga257']))
+        gpi = any(r['pad'] is p and r['reg'] == 'MSCR' and
+                  r['sss'] == '0000' and r['dir'] == 'I' for r in rows)
+        out.append('    { %3d, "%s", %3d, "%s", "-", %s },' % (
+            p['mscr'], p['name'], int(p['lqfp144'] or 0), p['bga257'],
+            'true' if gpi else 'false'))
     out += ['};', '',
             '/*',
             ' * The function MSCR[SSS] gives a pad; a value that is not here',
             ' * is reserved (Table 4-7, footnote 1)',
             ' */',
-            'static const MPC5744PPadFunction mpc5744p_pad_functions[] = {']
+            'static const MPC57xxPadFunction mpc5744p_pad_functions[] = {']
     for r in rows:
         if r['reg'] != 'MSCR' or r['module'] == 'Reserved':
             continue
         for sss in range(int(r['sss'], 2), int(r['sss_last'], 2) + 1):
             out.append('    { %3d, %2d, "%s", "%s", "%s" },' % (
                 r['pad']['mscr'], sss, r['signal'], r['module'], r['dir']))
+    out += ['};', '',
+            '/* The module input IMCRn[SSS] connects to a pad */',
+            'static const MPC57xxInputFunction mpc5744p_input_functions[] = {']
+    for r in rows:
+        if r['reg'] != 'IMCR' or r['module'] == 'Reserved':
+            continue
+        for sss in range(int(r['sss'], 2), int(r['sss_last'], 2) + 1):
+            out.append('    { %3d, %2d, %3d, "%s", "%s" },' % (
+                r['regnum'], sss, r['pad']['mscr'], r['signal'],
+                r['module']))
     out += ['};', '']
     return '\n'.join(out)
 
