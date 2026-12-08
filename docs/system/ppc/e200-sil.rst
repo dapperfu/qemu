@@ -314,13 +314,20 @@ UARTs and CAN
 The UARTs and CAN are not on the harness. They have host interfaces of
 their own: ``-serial`` for the LINFlexD the board wires to OpenSDA and to
 its LIN transceiver, and the ``canbusN`` machine properties for FlexCAN
-(:doc:`../devices/can`). The board connects them only where the netlist
-routes them to a powered transceiver. A CAN bus
-has two host endpoints, both ``-object`` on that bus.
-``can-host-socketcan`` binds it to a SocketCAN interface, ``can0`` or
-``vcan0``. Those are network interfaces, not ``/dev`` nodes.
-``can-host-candump`` writes every frame on the bus to a file in the
-``candump -l`` format::
+(:doc:`devkit-mpc5744p`, :doc:`../devices/can`). The board connects them
+only where the netlist routes them to a powered transceiver.
+
+The usual CAN form is a SocketCAN interface name on ``canbusN``. QEMU
+creates the bus and ``can-host-socketcan``. Use a real ``canN`` when you
+want frames on the physical network (best for real-time / HIL
+observation); ``vcanN`` stays on the host. Host ``ip link`` create and
+up are outside QEMU but are documented with the machine::
+
+  qemu-system-ppc -M devkit-mpc5744p,canbus0=can0 -kernel firmware.elf
+  qemu-system-ppc -M devkit-mpc5744p,canbus0=vcan0 -kernel firmware.elf
+
+The long form keeps explicit ``-object`` endpoints. ``can-host-candump``
+writes every frame on the bus to a file in the ``candump -l`` format::
 
   qemu-system-ppc -M devkit-mpc5744p,canbus0=canbus0 \
       -object can-bus,id=canbus0 \
@@ -341,14 +348,18 @@ command line, with a stimulus runner and a machine-readable log::
   scripts/e200_sil.py --socket /tmp/sil.sock --nets \
       plans/devkit-mpc5744p-nets.tsv run stimulus.json --log run.jsonl
 
-``tools/qemu-sil`` is the Rust laboratory CLI and libraries for the same
-protocol. Meson does not build it. From the source tree::
+The Rust laboratory CLI lives in the separate
+`qemu-eabivle-sil <https://github.com/dapperfu/qemu-eabivle-sil>`_
+repository. Meson does not build it. Point ``SIL_SRC`` at an absolute
+checkout and build from this tree (or build that repo on its own)::
 
-  make qemu-sil
-  make check-qemu-sil
+  SIL_SRC=/projects/qemu-eabivle-sil make qemu-sil
+  SIL_SRC=/projects/qemu-eabivle-sil make check-qemu-sil
 
-  tools/qemu-sil/target/release/qemu-sil --socket /tmp/sil.sock pin list
-  tools/qemu-sil/target/release/qemu-sil --socket /tmp/sil.sock pin set PA3 high
+  /projects/qemu-eabivle-sil/target/release/qemu-eabivle-sil \
+      --socket /tmp/sil.sock pin list
+  /projects/qemu-eabivle-sil/target/release/qemu-eabivle-sil \
+      --socket /tmp/sil.sock pin set PA3 high
 
 ``tests/e200/sil_harness.py`` runs a firmware end to end in strict
 lockstep (``make -C tests/e200 check-sil``), twice, and compares the logs.
