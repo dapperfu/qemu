@@ -29,6 +29,15 @@ OBJECT_DECLARE_SIMPLE_TYPE(MPC5744PFlexCANState, MPC5744P_FLEXCAN)
  */
 #define MPC5744P_FLEXCAN_NUM_IRQS   11
 
+/*
+ * Pin lines, for the SIUL2 (see mpc57xx_siul2.h): "tx" gives the level of
+ * CAN Tx; "tx-routed" and "rx-routed" say whether CAN Tx reaches a pad and
+ * CAN Rx comes from one. Unconnected, both count as routed.
+ */
+#define MPC5744P_FLEXCAN_TX         "tx"
+#define MPC5744P_FLEXCAN_TX_ROUTED  "tx-routed"
+#define MPC5744P_FLEXCAN_RX_ROUTED  "rx-routed"
+
 struct MPC5744PFlexCANState {
     SysBusDevice parent_obj;
 
@@ -36,6 +45,9 @@ struct MPC5744PFlexCANState {
     qemu_irq irq[MPC5744P_FLEXCAN_NUM_IRQS];
     CanBusState *canbus;
     CanBusClientState bus_client;
+    qemu_irq tx;
+    bool tx_routed;
+    bool rx_routed;
 
     /* Registers as 32-bit words, indexed by offset / 4 */
     uint32_t regs[MPC5744P_FLEXCAN_NUM_REGS];

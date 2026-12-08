@@ -31,6 +31,17 @@
  * locking, abort (MCR[AEN]), error and bus-off states, listen-only and
  * loop-back modes, the ECC registers.
  *
+ * Pins (MPC5744PRM 45.2, 16.2.11, 16.2.12, Tables 4-7 and 4-9): frames
+ * reach the CAN bus backend only while the SIUL2 routes CAN Tx to a pad
+ * and CAN Rx from one ("tx-routed", "rx-routed"). A transmitter that is
+ * not on the bus, or cannot hear it through CAN Rx, never sees its ACK
+ * slot (ACKERR, BIT0ERR in 45.3.9): as errors are not modelled, its
+ * buffer stays pending (CODE 0b1100) until both pads are muxed, and is
+ * sent then. Frames on the bus while CAN Rx comes from no pad are lost.
+ * With nothing on those inputs both count as routed. The "tx" output
+ * gives the SIUL2 the level of CAN Tx: recessive (1, 45.2.2) between
+ * frames; the bits of a frame are not rendered as pin edges.
+ *
  * Copyright (c) 2026 the e200 fork authors.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -249,6 +260,11 @@ static void fc_tx_pending(MPC5744PFlexCANState *s)
     if (!fc_running(s)) {
         return;
     }
+    if (!s->tx_routed || !s->rx_routed) {
+        /* Off the bus: no ACK, so the frames stay pending (see top) */
+        trace_mpc5744p_flexcan_unrouted(s->tx_routed, s->rx_routed);
+        return;
+    }
     for (i = 0; i < nmb; i++) {
         if ((fc_mb(s, i)[0] & CS_CODE_MASK) >> CS_CODE_SHIFT == CODE_TX_DATA) {
             fc_tx(s, i);
@@ -323,9 +339,8 @@ static void fc_write32(MPC5744PFlexCANState *s, hwaddr addr, uint32_t val)
     default:
         s->regs[R(addr)] = val;
         if (addr >= A_MB && addr < A_MB_END && (addr & 0xc) == 0 &&
-            (val & CS_CODE_MASK) >> CS_CODE_SHIFT == CODE_TX_DATA &&
-            fc_running(s)) {
-            fc_tx(s, (addr - A_MB) / 16);
+            (val & CS_CODE_MASK) >> CS_CODE_SHIFT == CODE_TX_DATA) {
+            fc_tx_pending(s);
         }
         break;
     }
@@ -394,6 +409,10 @@ static ssize_t fc_receive(CanBusClientState *client,
     if (!fc_running(s)) {
         return 0;
     }
+    if (!s->rx_routed) {
+        /* CAN Rx comes from no pad: the frames are lost */
+        return frames_cnt;
+    }
     for (i = 0; i < frames_cnt; i++) {
         if (frames[i].can_id & QEMU_CAN_ERR_FLAG ||
             frames[i].flags & QEMU_CAN_FRMF_TYPE_FD) {
@@ -421,6 +440,26 @@ static void fc_reset(DeviceState *dev)
     s->regs[R(A_RX14MASK)] = 0xffffffffu;
     s->regs[R(A_RX15MASK)] = 0xffffffffu;
     fc_update_irq(s);
+    /* CAN Tx is recessive between frames; the routing is the SIUL2's */
+    qemu_set_irq(s->tx, 1);
+}
+
+static void fc_set_tx_routed(void *opaque, int n, int level)
+{
+    MPC5744PFlexCANState *s = opaque;
+
+    s->tx_routed = level;
+    fc_tx_pending(s);
+    fc_update_irq(s);
+}
+
+static void fc_set_rx_routed(void *opaque, int n, int level)
+{
+    MPC5744PFlexCANState *s = opaque;
+
+    s->rx_routed = level;
+    fc_tx_pending(s);
+    fc_update_irq(s);
 }
 
 static void fc_init(Object *obj)
@@ -434,6 +473,14 @@ static void fc_init(Object *obj)
     for (i = 0; i < MPC5744P_FLEXCAN_NUM_IRQS; i++) {
         sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq[i]);
     }
+    /* Routed until a SIUL2 says otherwise */
+    s->tx_routed = true;
+    s->rx_routed = true;
+    qdev_init_gpio_out_named(DEVICE(obj), &s->tx, MPC5744P_FLEXCAN_TX, 1);
+    qdev_init_gpio_in_named(DEVICE(obj), fc_set_tx_routed,
+                            MPC5744P_FLEXCAN_TX_ROUTED, 1);
+    qdev_init_gpio_in_named(DEVICE(obj), fc_set_rx_routed,
+                            MPC5744P_FLEXCAN_RX_ROUTED, 1);
 }
 
 static void fc_realize(DeviceState *dev, Error **errp)
@@ -451,11 +498,13 @@ static void fc_realize(DeviceState *dev, Error **errp)
 
 static const VMStateDescription vmstate_fc = {
     .name = TYPE_MPC5744P_FLEXCAN,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, MPC5744PFlexCANState,
                              MPC5744P_FLEXCAN_NUM_REGS),
+        VMSTATE_BOOL(tx_routed, MPC5744PFlexCANState),
+        VMSTATE_BOOL(rx_routed, MPC5744PFlexCANState),
         VMSTATE_END_OF_LIST()
     },
 };
