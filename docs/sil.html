@@ -292,11 +292,13 @@
     <p class="eyebrow">The Rust tool</p>
     <h2 class="fw-bold mb-3">Everything <code>qemu-sil</code> provides</h2>
     <p class="text-body-secondary col-lg-9 mb-5">
-      The client lives in <code>tools/qemu-sil</code>. It speaks JSON Lines
-      protocol v2 to the <code>e200-sil-bridge</code> chardev. Pin and net
-      names come from QEMU's <code>READY</code> inventory; the tool does
-      not ship a second pin database. Meson does not build it: a plain
-      QEMU build does not need Rust.
+      The client lives in the separate
+      <a href="https://github.com/dapperfu/qemu-eabivle-sil"><code>qemu-eabivle-sil</code></a>
+      repository. It speaks JSON Lines protocol v2 to the
+      <code>e200-sil-bridge</code> chardev. Pin and net names come from
+      QEMU's <code>READY</code> inventory; the tool does not ship a second
+      pin database. Meson does not build it: a plain QEMU build does not
+      need Rust.
     </p>
 
     <div class="row g-4">
@@ -526,15 +528,16 @@
     <h2 class="fw-bold mb-4">Build the emulator, build the instrument, open the socket</h2>
     <div class="row g-4">
       <div class="col-lg-6">
-        <h3 class="h6 text-body-secondary">Build QEMU and <code>qemu-sil</code></h3>
+        <h3 class="h6 text-body-secondary">Build QEMU and <code>qemu-eabivle-sil</code></h3>
 <pre><code>git clone -b e200-vle-mpc5744p https://github.com/dapperfu/qemu.git
 cd qemu
 mkdir build-e200 &amp;&amp; cd build-e200
 ../configure --target-list=ppc-softmmu
 make -j$(nproc)
 
-# from the source tree or the build directory
-make qemu-sil</code></pre>
+# external client (SIL_SRC absolute path)
+git clone https://github.com/dapperfu/qemu-eabivle-sil.git /projects/qemu-eabivle-sil
+SIL_SRC=/projects/qemu-eabivle-sil make -C .. qemu-sil</code></pre>
       </div>
       <div class="col-lg-6">
         <h3 class="h6 text-body-secondary">Boot firmware with the SIL bridge</h3>
@@ -548,13 +551,13 @@ make qemu-sil</code></pre>
     <div class="row g-4 mt-1">
       <div class="col-lg-12">
         <h3 class="h6 text-body-secondary">Talk to the harness</h3>
-<pre><code>tools/qemu-sil/target/release/qemu-sil --socket /tmp/sil.sock info
-tools/qemu-sil/target/release/qemu-sil --socket /tmp/sil.sock pin list
-tools/qemu-sil/target/release/qemu-sil --socket /tmp/sil.sock pin set part:SW1 high
-tools/qemu-sil/target/release/qemu-sil --socket /tmp/sil.sock pin watch led-red --seconds 5
-tools/qemu-sil/target/release/qemu-sil --socket /tmp/sil.sock \
+<pre><code>/projects/qemu-eabivle-sil/target/release/qemu-eabivle-sil --socket /tmp/sil.sock info
+/projects/qemu-eabivle-sil/target/release/qemu-eabivle-sil --socket /tmp/sil.sock pin list
+/projects/qemu-eabivle-sil/target/release/qemu-eabivle-sil --socket /tmp/sil.sock pin set part:SW1 high
+/projects/qemu-eabivle-sil/target/release/qemu-eabivle-sil --socket /tmp/sil.sock pin watch led-red --seconds 5
+/projects/qemu-eabivle-sil/target/release/qemu-eabivle-sil --socket /tmp/sil.sock \
     capture --pins led-red,led-green --duration 2s --output run.vcd --lockstep
-tools/qemu-sil/target/release/qemu-sil --socket /tmp/sil.sock \
+/projects/qemu-eabivle-sil/target/release/qemu-eabivle-sil --socket /tmp/sil.sock \
     test run scenario.yaml --junit results.xml</code></pre>
       </div>
     </div>
@@ -591,9 +594,9 @@ tools/qemu-sil/target/release/qemu-sil --socket /tmp/sil.sock \
         <h3 class="h6">Long free-running waveforms</h3>
         <p class="text-body-secondary small mb-0">
           Short PWM, pulse, sine and ramp schedules expand in Rust into
-          timed drives. Multi-second dense waveforms need the bridge's
-          compact schedule once that lands; until then the 4096 deferred
-          queue is the limit.
+          timed drives. Longer dense waveforms use the bridge's compact
+          <code>WAVE</code> schedule when expansion would exceed the 4096
+          deferred queue.
         </p>
       </div>
     </div>
@@ -608,8 +611,8 @@ tools/qemu-sil/target/release/qemu-sil --socket /tmp/sil.sock \
     <span>qemu-sil · e200 / VLE fork of QEMU. QEMU is licensed under the
       GNU GPL, version 2.</span>
     <a class="link-secondary"
-       href="https://github.com/dapperfu/qemu/tree/e200-vle-mpc5744p/tools/qemu-sil">
-      tools/qemu-sil on GitHub
+       href="https://github.com/dapperfu/qemu-eabivle-sil">
+      qemu-eabivle-sil on GitHub
     </a>
   </div>
 </footer>
