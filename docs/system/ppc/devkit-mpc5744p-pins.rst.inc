@@ -588,12 +588,12 @@ Source: SCH-29333 Rev. E1 (23 May 2019). The path is the one the default jumper 
      - -
    * - P111-3
      - -
-     - unresolved
+     - nc
      - -
      - -
    * - P111-4
-     - -
-     - unresolved
+     - GND
+     - gnd
      - -
      - -
 
