@@ -5,10 +5,12 @@
  * Written with AI assistance; under docs/devel/code-provenance.rst it must
  * never be submitted to upstream QEMU.
  *
- * The wiring is the one the NXP examples for the board rely on: the RGB
- * LED on PC11, PC12 and PC13 (lit when low), SW1 and SW2 on PF12 and PF13
- * (high when pressed, REQ30 and REQ31 of MPC5744PRM Table 4-7), the
- * potentiometer on ADC1_AN6 and the LIN transceiver on LINFlexD_0.
+ * The wiring is that of the Rev. E1 schematic (SCH-29333 E1): the RGB LED
+ * D7 on PC11, PC12 and PC13 (lit when low, sheet 9), SW1 and SW2 on PF12
+ * and PF13 (high when pressed, REQ30 and REQ31 of MPC5744PRM Table 4-7),
+ * the potentiometer on ADC1_AN6, the OpenSDA serial port on LINFlexD_0
+ * (sheet 8) and the SBC's LIN transceiver on LINFlexD_1 through J175
+ * (sheet 11).
  *
  * Copyright (c) 2026 the e200 fork authors.
  *
@@ -135,9 +137,9 @@ static void test_potentiometer(void)
 }
 
 /*
- * LINFlexD_0 is behind the LIN transceiver, which puts what TXD sends on
- * RXD too while it has its supply. LINFlexD_1 goes to the USB serial port
- * and hears nothing back.
+ * LINFlexD_1 is behind the SBC's LIN transceiver, which puts what TXD
+ * sends on RXD too while J175 joins them and the SBC has its 12 V.
+ * LINFlexD_0 goes to the OpenSDA serial port and hears nothing back.
  */
 static void lin_echo(const char *args, bool echo)
 {
@@ -154,9 +156,9 @@ static void lin_echo(const char *args, bool echo)
         qtest_writeb(qts, base[i] + BDRL + 3, 0xA5);
         g_assert_cmphex(qtest_readl(qts, base[i] + UARTSR) &
                         (UARTSR_DTF | UARTSR_DRF), ==,
-                        UARTSR_DTF | (i == 0 && echo ? UARTSR_DRF : 0));
+                        UARTSR_DTF | (i == 1 && echo ? UARTSR_DRF : 0));
         g_assert_cmphex(qtest_readl(qts, base[i] + BDRM) & 0xff, ==,
-                        i == 0 && echo ? 0xA5 : 0);
+                        i == 1 && echo ? 0xA5 : 0);
     }
     qtest_quit(qts);
 }
@@ -164,7 +166,8 @@ static void lin_echo(const char *args, bool echo)
 static void test_lin_echo(void)
 {
     lin_echo("-M devkit-mpc5744p", true);
-    lin_echo("-M devkit-mpc5744p,lin-transceiver=off", false);
+    lin_echo("-M devkit-mpc5744p,ext-12v=off", false);
+    lin_echo("-M devkit-mpc5744p,jumpers=J175=3-5+4-6", false);
 }
 
 int main(int argc, char **argv)

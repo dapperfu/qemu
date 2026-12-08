@@ -13,10 +13,11 @@
 # flash, found by the SSCM boot search; output on LINFlexD_1) the same
 # way. A run passes when it exits 0 and its log ends in "boot: PASS".
 #
-# `check-sil` runs devkit_sil.elf with sil_harness.py on the
-# software-in-the-loop bridge (docs/system/ppc/e200-sil.rst), twice on
-# each CPU: the harness plays the buttons and the potentiometer and
-# checks the LEDs, and the two traces of the bridge have to be the same.
+# `check-sil` runs devkit_sil.elf with sil_harness.py on the harness
+# interface (docs/system/ppc/e200-sil.rst, protocol 2), in strict
+# lockstep, twice on each CPU: the harness plays the buttons, the
+# potentiometer and a header pin and checks the LEDs and another header
+# pin, and the two logs of the protocol have to be the same.
 #
 # `check-freertos` runs the Hello_World_FreeRTOS example of the
 # DEVKIT-MPC5744P examples (a VLE image for the e200z4251n3, ELF or BIN)
@@ -119,11 +120,11 @@ check-sil: $(SIL_IMAGES:%=$(BUILD)/%.elf)
 	    for run in 1 2; do \
 	      timeout $(TIMEOUT) python3 $(SRC_DIR)sil_harness.py \
 	        --qemu $(QEMU) --cpu $$cpu \
-	        --trace $(BUILD)/$$img-$$cpu.trace$$run \
+	        --log $(BUILD)/$$img-$$cpu.sil$$run.jsonl \
 	        $(BUILD)/$$img.elf > $$log 2>&1 || ok=0; \
 	    done; \
-	    if [ $$ok -eq 1 ] && cmp -s $(BUILD)/$$img-$$cpu.trace1 \
-	                              $(BUILD)/$$img-$$cpu.trace2; then \
+	    if [ $$ok -eq 1 ] && cmp -s $(BUILD)/$$img-$$cpu.sil1.jsonl \
+	                              $(BUILD)/$$img-$$cpu.sil2.jsonl; then \
 	      echo "PASS $$img on $$cpu"; \
 	    else echo "FAIL $$img on $$cpu"; \
 	         cat $$log; status=1; fi; \

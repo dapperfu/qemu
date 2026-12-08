@@ -478,3 +478,6 @@ tt_atlantis_prcm_write(uint32_t domain, uint64_t offset, uint64_t data) "domain 
 # mpc5744p_sscm.c (e200 fork)
 mpc5744p_sscm_read(uint64_t addr, unsigned size, uint64_t val) "addr 0x%02" PRIx64 " size %u -> 0x%" PRIx64
 mpc5744p_sscm_write(uint64_t addr, unsigned size, uint64_t val) "addr 0x%02" PRIx64 " size %u <- 0x%" PRIx64
+
+# e200_board.c (e200 fork)
+e200_board_net(const char *net, const char *value, int64_t uv, const char *cause) "%s %s %" PRId64 " uV (%s)"

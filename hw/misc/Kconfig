@@ -312,3 +312,6 @@ config E200_TESTDEV
 
 config E200_SIL
     bool
+
+config E200_BOARD
+    bool

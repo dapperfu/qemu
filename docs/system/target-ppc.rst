@@ -18,6 +18,7 @@ help``.
    :maxdepth: 1
 
    ppc/amigang
+   ppc/devkit-mpc5744p
    ppc/e200-sil
    ppc/embedded
    ppc/powermac

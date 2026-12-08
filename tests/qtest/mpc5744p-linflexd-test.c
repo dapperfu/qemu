@@ -19,8 +19,11 @@
 #include "qemu/osdep.h"
 #include "libqtest.h"
 
-#define LINFLEXD0   0xFBE84000
-#define LINFLEXD1   0xFFE90000      /* serial0 */
+#define LINFLEXD0   0xFBE84000      /* serial0: OpenSDA on Rev. E1 */
+#define LINFLEXD1   0xFFE90000
+/* The instance under test, the one on serial0 */
+#define DUT         LINFLEXD0
+#define DUT_PATH    "/machine/soc/linflexd_0"
 
 #define LINCR1      0x00
 #define LINIER      0x04
@@ -101,12 +104,12 @@ static QTestState *start_with_serial(int *sock_fd)
 
 static uint32_t rd(QTestState *qts, uint32_t reg)
 {
-    return qtest_readl(qts, LINFLEXD1 + reg);
+    return qtest_readl(qts, DUT + reg);
 }
 
 static void wr(QTestState *qts, uint32_t reg, uint32_t val)
 {
-    qtest_writel(qts, LINFLEXD1 + reg, val);
+    qtest_writel(qts, DUT + reg, val);
 }
 
 /* The DEVKIT example's initLINFlexD_1 sequence, with extra UARTCR bits */
@@ -225,12 +228,12 @@ static void test_transmit(void)
     char buf[8];
     QTestState *qts = start_with_serial(&sock_fd);
 
-    qtest_irq_intercept_out_named(qts, "/machine/soc/linflexd_1",
+    qtest_irq_intercept_out_named(qts, DUT_PATH,
                                   "sysbus-irq");
     uart_init(qts, UARTCR_8N1_TXRX, 0);
 
     /* A byte store to DATA0, as the DEVKIT example does */
-    qtest_writeb(qts, LINFLEXD1 + BDRL + 3, 'A');
+    qtest_writeb(qts, DUT + BDRL + 3, 'A');
     g_assert_cmpint(recv(sock_fd, buf, 1, 0), ==, 1);
     g_assert_cmpint(buf[0], ==, 'A');
     g_assert_cmphex(rd(qts, UARTSR) & UARTSR_DTF, ==, UARTSR_DTF);
@@ -240,7 +243,7 @@ static void test_transmit(void)
     wr(qts, UARTSR, UARTSR_DTF);
     g_assert_cmphex(rd(qts, UARTSR) & UARTSR_DTF, ==, 0);
     wr(qts, LINIER, LINIER_DTIE);
-    qtest_writeb(qts, LINFLEXD1 + BDRL + 3, 'B');
+    qtest_writeb(qts, DUT + BDRL + 3, 'B');
     g_assert_cmpint(recv(sock_fd, buf, 1, 0), ==, 1);
     g_assert_cmpint(buf[0], ==, 'B');
     g_assert_true(qtest_get_irq(qts, IRQ_TX));
@@ -248,7 +251,7 @@ static void test_transmit(void)
     g_assert_false(qtest_get_irq(qts, IRQ_TX));
 
     /* Writing DATA1-DATA3 alone sends nothing */
-    qtest_writeb(qts, LINFLEXD1 + BDRL + 2, 'x');
+    qtest_writeb(qts, DUT + BDRL + 2, 'x');
     g_assert_cmphex(rd(qts, UARTSR) & UARTSR_DTF, ==, 0);
 
     close(sock_fd);
@@ -282,7 +285,7 @@ static void test_receive(void)
     int sock_fd;
     QTestState *qts = start_with_serial(&sock_fd);
 
-    qtest_irq_intercept_out_named(qts, "/machine/soc/linflexd_1",
+    qtest_irq_intercept_out_named(qts, DUT_PATH,
                                   "sysbus-irq");
     uart_init(qts, UARTCR_8N1_TXRX, 0);
     wr(qts, LINIER, LINIER_DRIE | LINIER_BOIE);
@@ -350,7 +353,7 @@ static void test_loopback(void)
     QTestState *qts = start();
 
     uart_init(qts, UARTCR_8N1_TXRX, LINCR1_LBKM);
-    qtest_writeb(qts, LINFLEXD1 + BDRL + 3, 0x5A);
+    qtest_writeb(qts, DUT + BDRL + 3, 0x5A);
     g_assert_cmphex(rd(qts, UARTSR) & (UARTSR_DTF | UARTSR_DRF), ==,
                     UARTSR_DTF | UARTSR_DRF);
     g_assert_cmphex(rd(qts, BDRM) & 0xff, ==, 0x5A);
@@ -363,7 +366,7 @@ static void test_init_clears_flags(void)
     QTestState *qts = start();
 
     uart_init(qts, UARTCR_8N1_TXRX, LINCR1_LBKM);
-    qtest_writeb(qts, LINFLEXD1 + BDRL + 3, 0x33);
+    qtest_writeb(qts, DUT + BDRL + 3, 0x33);
     g_assert_cmphex(rd(qts, UARTSR) & 0x206, ==, 0x206);
     wr(qts, LINCR1, rd(qts, LINCR1) | LINCR1_INIT);
     g_assert_cmphex(rd(qts, UARTSR) & 0x206, ==, 0);
@@ -558,7 +561,7 @@ static void test_lin_slave(void)
     int sock_fd;
     QTestState *qts = start_lin(&sock_fd, true);
 
-    qtest_irq_intercept_out_named(qts, "/machine/soc/linflexd_1",
+    qtest_irq_intercept_out_named(qts, DUT_PATH,
                                   "sysbus-irq");
     lin_init(qts, LINCR1_BF | LINCR1_MBL13);
     wr(qts, LINIER, LINIER_HRIE);

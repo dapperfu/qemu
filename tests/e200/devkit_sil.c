@@ -6,6 +6,8 @@
  * e200 fork only; not for upstream (docs/devel/code-provenance.rst).
  *
  *   - the red LED (PC11) is lit while SW1 (PF12) is pressed;
+ *   - header pin J1-2 (PA3, GPIO[3] by MSCR[SSS] 0) follows J1-4 (PA4),
+ *     an input with its pull-down on (SCH-29333 E1 sheet 10);
  *   - the green LED (PC12) is lit while the potentiometer (ADC1_AN6) is
  *     above half scale;
  *   - SW2 (PF13) ends the program: main() returns 0, which devkit_crt0.S
@@ -34,6 +36,7 @@
 #define GPDI(n)     (SIUL2 + 0x1500 + (n))
 #define MSCR_OBE    0x02000000u
 #define MSCR_IBE    0x00080000u
+#define MSCR_PUE    0x00010000u
 
 #define ADC_MCR     (ADC_1 + 0x000)
 #define ADC_NCMR0   (ADC_1 + 0x0A4)
@@ -49,6 +52,8 @@
 #define LED_GREEN   PAD('C', 12)
 #define SW1         PAD('F', 12)
 #define SW2         PAD('F', 13)
+#define J1_2        PAD('A', 3)
+#define J1_4        PAD('A', 4)
 #define POT_CHANNEL 6
 
 #define HALF_SCALE  2048
@@ -78,6 +83,9 @@ int main(void)
     REG32(MSCR(LED_GREEN)) = MSCR_OBE;
     REG32(MSCR(SW1)) = MSCR_IBE;
     REG32(MSCR(SW2)) = MSCR_IBE;
+    REG8(GPDO(J1_2)) = 0;
+    REG32(MSCR(J1_2)) = MSCR_OBE;
+    REG32(MSCR(J1_4)) = MSCR_IBE | MSCR_PUE;
 
     /* One-shot conversions of the potentiometer, out of power down */
     REG32(ADC_NCMR0) = 1u << POT_CHANNEL;
@@ -85,6 +93,7 @@ int main(void)
 
     while (!REG8(GPDI(SW2))) {
         led(LED_RED, REG8(GPDI(SW1)));
+        REG8(GPDO(J1_2)) = REG8(GPDI(J1_4));
         led(LED_GREEN, convert(POT_CHANNEL) > HALF_SCALE);
     }
     return 0;

@@ -175,6 +175,7 @@ config DEVKIT_MPC5744P
     select MPC5744P_SOC
     select LED
     select E200_SIL
+    select E200_BOARD
 
 config E500
     bool

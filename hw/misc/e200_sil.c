@@ -1,27 +1,33 @@
 /*
- * e200 software-in-the-loop I/O bridge: lets a test harness outside QEMU
- * drive the pins and the analog inputs of an emulated board, watch its
- * pins, and step virtual time. Emulator-only: no such device exists on
- * any chip.
+ * e200 software-in-the-loop harness interface, protocol version 2
  *
  * e200 fork only (github.com/dapperfu/qemu, branch e200-vle-mpc5744p).
  * Written with AI assistance; under docs/devel/code-provenance.rst it must
  * never be submitted to upstream QEMU.
  *
- * The harness talks to the "chardev" backend, usually a Unix or a TCP
- * socket. The protocol is one JSON object on a line in each direction;
- * docs/system/ppc/e200-sil.rst describes it and is the reference. It is
- * apart from QMP, which keeps managing the machine, and from qtest, which
- * stays the tool for testing the device models themselves.
+ * A test harness outside QEMU (a plant model, a test runner) talks to this
+ * device over a chardev, usually a Unix socket. It plays what is plugged
+ * into the board: it drives and samples the board's nets at the connector
+ * boundary, presses the buttons, turns the potentiometer, injects faults,
+ * and steps virtual time in lock with the machine. It never touches guest
+ * memory or the chip's registers: what it drives reaches the firmware
+ * through the board nets (hw/misc/e200_board.c) and the SIUL2, so the pin
+ * muxing and the pad configuration decide what the firmware sees.
  *
- * The bridge knows no chip. The board gives it its pins and its analog
- * inputs (e200_sil_add_pin(), e200_sil_add_analog()) and puts it between
- * the pin controller and whatever it had wired to a pin. A pin is driven
- * through the line the board uses for a level from outside, so the pin
- * controller decides what the chip sees: a level on a pin that the
- * firmware drives changes nothing, and the harness is told about it. An
- * analog level goes to the converter's input as the result it would
- * give; the firmware still has to start a conversion to see it.
+ * docs/system/ppc/e200-sil.rst is the reference for the protocol. In
+ * short: one message per frame, JSON Lines by default (the codec is
+ * behind E200SILCodec), each with "v", "type", "seq" and, from QEMU, the
+ * virtual time "t" in nanoseconds of QEMU_CLOCK_VIRTUAL. The harness
+ * sends HELLO, RESET, DRIVE, SAMPLE, FAULT, CONTINUE; QEMU answers with
+ * READY, RESET_DONE, SAMPLE_RESULT, ACK or ERROR and reports OBSERVE,
+ * EDGE_BATCH, SYNC and DIAG.
+ *
+ * In lockstep mode the machine stops at each boundary, reports what
+ * changed and a SYNC, and runs to the next boundary only when the harness
+ * says CONTINUE, so with -icount a run is the same every time. In strict
+ * mode the machine does not start before the harness has said HELLO with
+ * the right netlist hash and its first CONTINUE, and it stops when the
+ * harness goes away: no run goes on with values nobody put on the pins.
  *
  * The state of the bridge is not migrated.
  *
@@ -45,80 +51,123 @@
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-properties-system.h"
+#include "hw/gpio/mpc57xx_siul2.h"
 #include "hw/misc/e200_sil.h"
 #include "migration/vmstate.h"
 #include "system/cpus.h"
 #include "system/runstate.h"
-
-#define SIL_MAX_LINE        65536
-#define SIL_MAX_DEFERRED    65536
+#include "system/system.h"
 
 typedef enum {
-    SIL_OP_GPIO,
-    SIL_OP_ANALOG,
-    SIL_OP_RESET,
-} E200SILOp;
+    SIG_CONN,
+    SIG_NET,
+    SIG_PAD,
+    SIG_BUTTON,
+    SIG_POT,
+    SIG_LED,
+} SigKind;
+
+typedef struct Signal {
+    SigKind kind;
+    int index;
+    int net;
+} Signal;
+
+typedef enum {
+    DEFER_DRIVE,
+    DEFER_FAULT,
+    DEFER_SAMPLE,
+} DeferKind;
 
 struct E200SILDeferred {
     QTAILQ_ENTRY(E200SILDeferred) next;
-    int64_t time_ns;
+    int64_t t;
     int64_t seq;
-    E200SILOp op;
-    unsigned index;
-    int64_t value;
+    DeferKind kind;
+    QDict *req;
 };
 
-static const char * const sil_ops[] = {
-    "hello", "capabilities", "read_gpio", "drive_gpio", "drive_analog",
-    "advance_time", "run_until", "reset",
+static const char * const sil_features[] = {
+    "drive", "sample", "fault", "reset", "lockstep", "free", "edge_batch",
+    "diag",
 };
 
-/* Known to the protocol, not done by this version of the bridge */
-static const char * const sil_unsupported[] = {
-    "uart_rx", "uart_tx", "can_rx", "can_tx", "pwm_edge", "interrupt",
-    "watchdog_reset",
-};
-
-static const char * const sil_events[] = {
-    "ack", "error", "gpio_changed", "contention", "stopped", "reset",
-};
-
-static E200SILPin *sil_pin(E200SILState *s, unsigned n)
-{
-    return &g_array_index(s->pins, E200SILPin, n);
-}
-
-static E200SILAnalog *sil_analog(E200SILState *s, unsigned n)
-{
-    return &g_array_index(s->analogs, E200SILAnalog, n);
-}
+static void sil_frame(E200SILState *s, QDict *req, const char *error);
 
 static int64_t sil_now(void)
 {
     return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 }
 
-static QDict *sil_msg(E200SILState *s, const char *event)
+/* JSON Lines: one object on a line, at most E200_SIL_MAX_LINE bytes */
+static void json_lines_receive(E200SILState *s, const uint8_t *buf, int size,
+                               void (*frame)(E200SILState *s, QDict *msg,
+                                             const char *error))
+{
+    int i;
+
+    for (i = 0; i < size; i++) {
+        if (buf[i] != '\n') {
+            if (s->line->len < E200_SIL_MAX_LINE - 1) {
+                g_string_append_c(s->line, buf[i]);
+            } else {
+                s->overflow = true;
+            }
+            continue;
+        }
+        if (s->overflow) {
+            frame(s, NULL, "line_too_long");
+        } else if (s->line->str[strspn(s->line->str, " \t\r")]) {
+            QObject *obj = qobject_from_json(s->line->str, NULL);
+            QDict *msg = qobject_to(QDict, obj);
+
+            if (msg) {
+                frame(s, msg, NULL);
+            } else {
+                frame(s, NULL, "bad_json");
+            }
+            qobject_unref(obj);
+        }
+        g_string_truncate(s->line, 0);
+        s->overflow = false;
+    }
+}
+
+static void json_lines_encode(QDict *msg, GString *out)
+{
+    GString *line = qobject_to_json(QOBJECT(msg));
+
+    g_string_append_len(out, line->str, line->len);
+    g_string_append_c(out, '\n');
+    g_string_free(line, true);
+}
+
+const E200SILCodec e200_sil_json_lines = {
+    .name = "json-lines",
+    .receive = json_lines_receive,
+    .encode = json_lines_encode,
+};
+
+static QDict *sil_msg(E200SILState *s, const char *type)
 {
     QDict *msg = qdict_new();
 
     qdict_put_int(msg, "v", E200_SIL_VERSION);
-    qdict_put_str(msg, "session", s->session);
+    qdict_put_str(msg, "type", type);
     qdict_put_int(msg, "seq", s->out_seq++);
-    qdict_put_int(msg, "time_ns", sil_now());
-    qdict_put_str(msg, "event", event);
+    qdict_put_int(msg, "t", sil_now());
     return msg;
 }
 
-/* An answer to request @seq, or to a line that had no usable seq */
-static QDict *sil_reply(E200SILState *s, const char *event, int64_t seq)
+/* An answer to request @seq, or to a frame that had no usable seq */
+static QDict *sil_reply(E200SILState *s, const char *type, int64_t seq)
 {
-    QDict *msg = sil_msg(s, event);
+    QDict *msg = sil_msg(s, type);
 
     if (seq >= 0) {
-        qdict_put_int(msg, "reply_to", seq);
+        qdict_put_int(msg, "ref", seq);
     } else {
-        qdict_put_null(msg, "reply_to");
+        qdict_put_null(msg, "ref");
     }
     return msg;
 }
@@ -126,11 +175,11 @@ static QDict *sil_reply(E200SILState *s, const char *event, int64_t seq)
 static void sil_send(E200SILState *s, QDict *msg)
 {
     if (s->connected) {
-        GString *line = qobject_to_json(QOBJECT(msg));
+        g_autoptr(GString) out = g_string_new(NULL);
 
-        g_string_append_c(line, '\n');
-        qemu_chr_fe_write_all(&s->chr, (const uint8_t *)line->str, line->len);
-        g_string_free(line, true);
+        s->codec->encode(msg, out);
+        /* A harness that reads slowly holds the machine up, nothing drops */
+        qemu_chr_fe_write_all(&s->chr, (const uint8_t *)out->str, out->len);
     }
     qobject_unref(msg);
 }
@@ -139,7 +188,7 @@ static void G_GNUC_PRINTF(4, 5) sil_error(E200SILState *s, int64_t seq,
                                           const char *code,
                                           const char *fmt, ...)
 {
-    QDict *msg = sil_reply(s, "error", seq);
+    QDict *msg = sil_reply(s, "ERROR", seq);
     g_autofree char *text = NULL;
     va_list ap;
 
@@ -172,109 +221,221 @@ static QList *sil_str_list(const char * const *str, size_t n)
     return list;
 }
 
-static void sil_put_pin(QDict *msg, const E200SILPin *p)
+static void G_GNUC_PRINTF(3, 4) sil_put_fmt(QDict *msg, const char *key,
+                                           const char *fmt, ...)
 {
-    qdict_put_str(msg, "name", p->name);
-    if (p->net) {
-        qdict_put_str(msg, "net", p->net);
+    va_list ap;
+    char *text;
+
+    va_start(ap, fmt);
+    text = g_strdup_vprintf(fmt, ap);
+    va_end(ap);
+    qdict_put(msg, key, qstring_from_str(text));
+    g_free(text);
+}
+
+static int64_t sil_io_uv(E200SILState *s)
+{
+    return (int64_t)s->board->io_mv * 1000;
+}
+
+/* The signal an id names: "J1-2", "net:LED_RED", "pad:PC11", ... */
+static bool sil_signal(E200SILState *s, const char *id, Signal *sig)
+{
+    E200BoardState *b = s->board;
+    const E200BoardDesc *d = b->desc;
+    int i;
+
+    if (g_str_has_prefix(id, "net:")) {
+        sig->kind = SIG_NET;
+        sig->net = sig->index = e200_board_find_net(b, id + 4);
+        return sig->net >= 0;
     }
-    qdict_put_int(msg, "level", p->level);
-    if (p->driven >= 0) {
-        qdict_put_int(msg, "driven", p->driven);
+    if (g_str_has_prefix(id, "pad:")) {
+        for (i = 0; i < d->num_nets; i++) {
+            if (d->nets[i].pad >= 0 &&
+                !strcmp(e200_board_pad_name(b, d->nets[i].pad), id + 4)) {
+                sig->kind = SIG_PAD;
+                sig->index = d->nets[i].pad;
+                sig->net = i;
+                return true;
+            }
+        }
+        return false;
+    }
+    if (g_str_has_prefix(id, "part:")) {
+        for (i = 0; i < d->num_buttons; i++) {
+            if (!strcmp(d->buttons[i].name, id + 5)) {
+                *sig = (Signal) { SIG_BUTTON, i, d->buttons[i].net };
+                return true;
+            }
+        }
+        for (i = 0; i < d->num_pots; i++) {
+            if (!strcmp(d->pots[i].name, id + 5)) {
+                *sig = (Signal) { SIG_POT, i, d->pots[i].net };
+                return true;
+            }
+        }
+        return false;
+    }
+    if (g_str_has_prefix(id, "led:")) {
+        for (i = 0; i < d->num_leds; i++) {
+            if (!strcmp(d->leds[i].name, id + 4)) {
+                *sig = (Signal) { SIG_LED, i, d->leds[i].net };
+                return true;
+            }
+        }
+        return false;
+    }
+    i = e200_board_find_conn(b, id);
+    if (i < 0 || d->conns[i].net < 0) {
+        return false;
+    }
+    *sig = (Signal) { SIG_CONN, i, d->conns[i].net };
+    return true;
+}
+
+static const char *sil_direction(uint8_t drive)
+{
+    if (drive & MPC57XX_SIUL2_NULL_STATE) {
+        return "null";
+    }
+    switch (drive & MPC57XX_SIUL2_DRIVE_MASK) {
+    case MPC57XX_SIUL2_DRIVE_LOW:
+    case MPC57XX_SIUL2_DRIVE_HIGH:
+        return "out";
+    case MPC57XX_SIUL2_DRIVE_PERIPH:
+        return "periph";
+    }
+    return (drive & MPC57XX_SIUL2_IBE) ? "in" : "off";
+}
+
+static void sil_put_uv(QDict *msg, int64_t uv)
+{
+    if (uv >= 0) {
+        qdict_put_int(msg, "uv", uv);
+    } else {
+        qdict_put_null(msg, "uv");
     }
 }
 
-static void sil_put_capabilities(E200SILState *s, QDict *msg)
+/* What a net is: its value, its pad and the pad's function */
+static void sil_put_net(E200SILState *s, QDict *msg, int net)
 {
-    QList *pins = qlist_new();
-    QList *analogs = qlist_new();
-    QList *modes = qlist_new();
-    unsigned i;
+    E200BoardState *b = s->board;
+    const E200BoardNet *n = &b->desc->nets[net];
+    g_autofree char *conns = e200_board_net_conns(b, net);
+    g_auto(GStrv) list = g_strsplit(conns, " ", -1);
+    QList *ql = qlist_new();
+    int i;
 
-    for (i = 0; i < s->pins->len; i++) {
-        E200SILPin *p = sil_pin(s, i);
-        QDict *pin = qdict_new();
-
-        sil_put_pin(pin, p);
-        qlist_append(pins, pin);
+    for (i = 0; list[i] && *list[i]; i++) {
+        qlist_append_str(ql, list[i]);
     }
-    for (i = 0; i < s->analogs->len; i++) {
-        E200SILAnalog *a = sil_analog(s, i);
-        QDict *pin = qdict_new();
-
-        qdict_put_str(pin, "name", a->name);
-        if (a->net) {
-            qdict_put_str(pin, "net", a->net);
-        }
-        qdict_put_int(pin, "bits", a->bits);
-        qdict_put_int(pin, "vref_mv", a->vref_mv);
-        qlist_append(analogs, pin);
+    sil_put_fmt(msg, "id", "net:%s", n->name);
+    qdict_put_str(msg, "net", n->name);
+    qdict_put(msg, "conns", ql);
+    qdict_put_str(msg, "value",
+                  e200_board_value_name(e200_board_value(b, net)));
+    sil_put_uv(msg, e200_board_uv(b, net));
+    if (e200_board_contention(b, net)) {
+        qdict_put_bool(msg, "contention", true);
     }
-    qlist_append_str(modes, "realtime");
-    qlist_append_str(modes, "deterministic");
+    if (n->pad >= 0) {
+        g_autofree char *fn = e200_board_pad_function(b, n->pad);
 
-    qdict_put_str(msg, "protocol", "e200-sil");
-    qdict_put_str(msg, "machine", s->machine ?: "");
-    qdict_put(msg, "time_modes", modes);
-    qdict_put_str(msg, "time_mode",
-                  s->deterministic ? "deterministic" : "realtime");
-    /* Without -icount, virtual time follows the host between two stops */
-    qdict_put_bool(msg, "icount", icount_enabled());
-    qdict_put(msg, "ops", sil_str_list(sil_ops, ARRAY_SIZE(sil_ops)));
-    qdict_put(msg, "events",
-              sil_str_list(sil_events, ARRAY_SIZE(sil_events)));
-    qdict_put(msg, "unsupported",
-              sil_str_list(sil_unsupported, ARRAY_SIZE(sil_unsupported)));
-    qdict_put(msg, "pins", pins);
-    qdict_put(msg, "analog", analogs);
+        qdict_put_str(msg, "pad", e200_board_pad_name(b, n->pad));
+        qdict_put_str(msg, "function", fn);
+        qdict_put_str(msg, "direction", sil_direction(b->pad_drive[net]));
+    }
+    if (b->fault[net] != E200_BOARD_FAULT_NONE) {
+        qdict_put_str(msg, "fault", e200_board_fault_name(b->fault[net]));
+    }
 }
 
-/* The level of a pin, from the pin controller */
-static void sil_pin_in(void *opaque, int n, int level)
+static void sil_emit(E200SILState *s, QDict *msg)
 {
-    E200SILState *s = opaque;
-    E200SILPin *p = sil_pin(s, n);
-
-    level = !!level;
-    if (level == p->level) {
-        return;
-    }
-    p->level = level;
-    qemu_set_irq(p->out, level);
-    if (s->connected) {
-        QDict *msg = sil_msg(s, "gpio_changed");
-
-        qdict_put_str(msg, "pin", p->name);
-        if (p->net) {
-            qdict_put_str(msg, "net", p->net);
-        }
-        qdict_put_int(msg, "level", level);
+    s->events++;
+    if (s->batch) {
+        g_array_append_val(s->batched, msg);
+    } else {
         sil_send(s, msg);
     }
 }
 
-/* Returns true if the pin did not take the level: something else drives it */
-static bool sil_apply_gpio(E200SILState *s, unsigned n, int level)
+static void sil_board_event(void *opaque, const E200BoardEvent *ev)
 {
-    E200SILPin *p = sil_pin(s, n);
+    E200SILState *s = opaque;
+    QDict *msg;
 
-    p->driven = level;
-    qemu_set_irq(p->drive, level);
-    return level >= 0 && p->level != level;
+    if (!s->ready) {
+        return;
+    }
+    msg = sil_msg(s, "OBSERVE");
+    sil_put_net(s, msg, ev->net);
+    qdict_put_str(msg, "cause", e200_board_cause_name(ev->cause));
+    sil_emit(s, msg);
 }
 
-/* Returns true if the level is outside what the converter can tell apart */
-static bool sil_apply_analog(E200SILState *s, unsigned n, int64_t mv)
+/* The LEDs are parts, not nets: they are polled after every change */
+static void sil_led_event(void *opaque, const E200BoardEvent *ev)
 {
-    E200SILAnalog *a = sil_analog(s, n);
-    uint64_t max = (1ull << a->bits) - 1;
-    uint64_t code = 0;
+    E200SILState *s = opaque;
+    const E200BoardDesc *d = s->board->desc;
+    int i;
 
-    if (mv > 0) {
-        code = MIN((uint64_t)mv, a->vref_mv) * (max + 1) / a->vref_mv;
+    for (i = 0; i < d->num_leds; i++) {
+        bool lit = e200_board_led(s->board, i);
+        QDict *msg;
+
+        if (lit == s->leds[i]) {
+            continue;
+        }
+        s->leds[i] = lit;
+        if (!s->ready) {
+            continue;
+        }
+        msg = sil_msg(s, "OBSERVE");
+        sil_put_fmt(msg, "id", "led:%s", d->leds[i].name);
+        qdict_put_str(msg, "net", d->nets[d->leds[i].net].name);
+        qdict_put_str(msg, "value", lit ? "on" : "off");
+        qdict_put_str(msg, "color", d->leds[i].color);
+        qdict_put_str(msg, "cause", e200_board_cause_name(ev->cause));
+        sil_emit(s, msg);
     }
-    object_property_set_uint(a->obj, a->prop, MIN(code, max), &error_abort);
-    return mv < 0 || mv > a->vref_mv;
+}
+
+static void sil_undefined_read(void *opaque, unsigned pad)
+{
+    E200SILState *s = opaque;
+    int line = e200_board_pad_line(s->board, pad);
+    QDict *msg;
+
+    if (!s->ready) {
+        return;
+    }
+    msg = sil_msg(s, "DIAG");
+    qdict_put_str(msg, "code", "undefined_read");
+    qdict_put_str(msg, "pad", e200_board_pad_name(s->board, pad));
+    if (line >= 0) {
+        int i, net = -1;
+
+        for (i = 0; i < s->board->desc->num_nets && net < 0; i++) {
+            if (s->board->desc->nets[i].pad == (int)pad) {
+                net = i;
+            }
+        }
+        sil_put_net(s, msg, net);
+    }
+    qdict_put_str(msg, "message", "the firmware read a pad whose level is "
+                  "undefined; it read 0, which the hardware does not "
+                  "promise");
+    sil_emit(s, msg);
+}
+
+void e200_sil_attach_siul2(E200SILState *s, MPC57xxSIUL2State *siul2)
+{
+    mpc57xx_siul2_set_undefined_read(siul2, sil_undefined_read, s);
 }
 
 static void sil_deferred_rearm(E200SILState *s)
@@ -282,11 +443,17 @@ static void sil_deferred_rearm(E200SILState *s)
     E200SILDeferred *d = QTAILQ_FIRST(&s->deferred);
 
     if (d) {
-        timer_mod_ns(&s->deferred_timer, d->time_ns);
+        timer_mod_ns(&s->deferred_timer, d->t);
     } else {
         timer_del(&s->deferred_timer);
     }
 }
+
+static void sil_do_drive(E200SILState *s, const QDict *req, int64_t seq,
+                         bool reply);
+static void sil_do_fault(E200SILState *s, const QDict *req, int64_t seq,
+                         bool reply);
+static void sil_do_sample(E200SILState *s, const QDict *req, int64_t seq);
 
 static void sil_deferred_timer(void *opaque)
 {
@@ -294,53 +461,44 @@ static void sil_deferred_timer(void *opaque)
     int64_t now = sil_now();
     E200SILDeferred *d;
 
-    while ((d = QTAILQ_FIRST(&s->deferred)) && d->time_ns <= now) {
+    while ((d = QTAILQ_FIRST(&s->deferred)) && d->t <= now) {
         QTAILQ_REMOVE(&s->deferred, d, next);
-        switch (d->op) {
-        case SIL_OP_GPIO:
-            if (sil_apply_gpio(s, d->index, d->value) && s->connected) {
-                QDict *msg = sil_msg(s, "contention");
-
-                qdict_put_str(msg, "pin", sil_pin(s, d->index)->name);
-                sil_send(s, msg);
-            }
+        s->num_deferred--;
+        switch (d->kind) {
+        case DEFER_DRIVE:
+            sil_do_drive(s, d->req, d->seq, false);
             break;
-        case SIL_OP_ANALOG:
-            sil_apply_analog(s, d->index, d->value);
+        case DEFER_FAULT:
+            sil_do_fault(s, d->req, d->seq, false);
             break;
-        case SIL_OP_RESET:
-            qemu_system_reset_request(SHUTDOWN_CAUSE_HOST_QMP_SYSTEM_RESET);
+        case DEFER_SAMPLE:
+            sil_do_sample(s, d->req, d->seq);
             break;
         }
+        qobject_unref(d->req);
         g_free(d);
     }
     sil_deferred_rearm(s);
 }
 
-static bool sil_defer(E200SILState *s, int64_t seq, int64_t when,
-                      E200SILOp op, unsigned index, int64_t value)
+/* Requests for the same time take effect in the order of their seq */
+static bool sil_defer(E200SILState *s, const QDict *req, int64_t seq,
+                      int64_t t, DeferKind kind)
 {
     E200SILDeferred *d, *pos;
-    unsigned count = 0;
 
-    QTAILQ_FOREACH(pos, &s->deferred, next) {
-        count++;
-    }
-    if (count >= SIL_MAX_DEFERRED) {
-        sil_error(s, seq, "queue_full", "%u requests are waiting for their "
-                  "time already", count);
+    if (s->num_deferred >= E200_SIL_MAX_DEFERRED) {
+        sil_error(s, seq, "queue_full", "%u requests wait for their time "
+                  "already; this one has no effect", s->num_deferred);
         return false;
     }
-
     d = g_new0(E200SILDeferred, 1);
-    d->time_ns = when;
+    d->t = t;
     d->seq = seq;
-    d->op = op;
-    d->index = index;
-    d->value = value;
-    /* Requests for the same time are applied in the order they came */
+    d->kind = kind;
+    d->req = qdict_clone_shallow(req);
     QTAILQ_FOREACH(pos, &s->deferred, next) {
-        if (pos->time_ns > when) {
+        if (pos->t > t) {
             break;
         }
     }
@@ -349,257 +507,600 @@ static bool sil_defer(E200SILState *s, int64_t seq, int64_t when,
     } else {
         QTAILQ_INSERT_TAIL(&s->deferred, d, next);
     }
+    s->num_deferred++;
     sil_deferred_rearm(s);
     return true;
 }
 
 /*
- * The time_ns of a request that can wait for its time. Sets @when to that
- * time, or to -1 for a request to apply at once. Returns false after
- * sending the error for a time that is past.
+ * The "t" of a request that can wait for its time: -1 for now. Returns
+ * false after sending the error for a time that is past.
  */
 static bool sil_when(E200SILState *s, const QDict *req, int64_t seq,
-                     int64_t *when)
+                     int64_t *t)
 {
     int64_t now = sil_now();
 
-    *when = -1;
-    if (!qdict_haskey(req, "time_ns")) {
+    *t = -1;
+    if (!qdict_haskey(req, "t")) {
         return true;
     }
-    if (!sil_get_int(req, "time_ns", when)) {
-        sil_error(s, seq, "bad_request", "time_ns is not an integer");
+    if (!sil_get_int(req, "t", t)) {
+        sil_error(s, seq, "bad_request", "t is not an integer");
         return false;
     }
-    if (*when < now) {
-        sil_error(s, seq, "late", "time_ns %" PRId64 " is before now, %"
-                  PRId64, *when, now);
+    if (*t < now) {
+        sil_error(s, seq, "late", "t %" PRId64 " is before now, %" PRId64,
+                  *t, now);
         return false;
     }
-    if (*when == now) {
-        *when = -1;
+    if (*t == now) {
+        *t = -1;
     }
     return true;
 }
 
-static void sil_op_hello(E200SILState *s, const QDict *req, int64_t seq)
+static bool sil_find(E200SILState *s, const QDict *req, int64_t seq,
+                     Signal *sig)
 {
-    const char *mode = qdict_get_try_str(req, "time_mode");
-    bool deterministic = s->deterministic;
-    QDict *msg;
+    const char *id = qdict_get_try_str(req, "id");
 
-    if (qdict_haskey(req, "time_mode")) {
-        if (mode && !strcmp(mode, "deterministic")) {
-            deterministic = true;
-        } else if (mode && !strcmp(mode, "realtime")) {
-            deterministic = false;
-        } else {
-            sil_error(s, seq, "bad_request", "time_mode is neither "
-                      "\"realtime\" nor \"deterministic\"");
-            return;
-        }
-    }
-    if (s->run_pending) {
-        sil_error(s, seq, "busy", "request %" PRId64 " is still running",
-                  s->run_seq);
-        return;
-    }
-    if (deterministic && runstate_is_running()) {
-        vm_stop(RUN_STATE_PAUSED);
-    } else if (!deterministic && s->deterministic) {
-        vm_start();
-    }
-    s->deterministic = deterministic;
-
-    msg = sil_reply(s, "ack", seq);
-    sil_put_capabilities(s, msg);
-    sil_send(s, msg);
-}
-
-/*
- * The pin that a request names, by its name or by its net. Returns false
- * after sending the error if there is none.
- */
-static bool sil_find_pin(E200SILState *s, const QDict *req, int64_t seq,
-                         unsigned *n)
-{
-    const char *name = qdict_get_try_str(req, "pin");
-
-    if (!name) {
-        sil_error(s, seq, "bad_request", "the request names no pin");
+    if (!id) {
+        sil_error(s, seq, "bad_request", "the request names no id");
         return false;
     }
-    for (*n = 0; *n < s->pins->len; (*n)++) {
-        E200SILPin *p = sil_pin(s, *n);
-
-        if (!strcmp(name, p->name) || (p->net && !strcmp(name, p->net))) {
-            return true;
-        }
+    if (!sil_signal(s, id, sig)) {
+        sil_error(s, seq, "unknown_signal", "no signal \"%s\" on %s Rev. %s",
+                  id, s->board->desc->board, s->board->desc->rev);
+        return false;
     }
-    sil_error(s, seq, "unknown_pin", "no pin \"%s\"", name);
-    return false;
+    return true;
 }
 
-static void sil_op_read_gpio(E200SILState *s, const QDict *req, int64_t seq)
+/* Checks a DRIVE and works out what it puts on the net */
+static bool sil_parse_drive(E200SILState *s, const QDict *req, int64_t seq,
+                            Signal *sig, E200BoardDrive *drv)
 {
-    QDict *msg;
-    unsigned n;
+    const char *mode = qdict_get_try_str(req, "mode");
+    QObject *value = qdict_get(req, "value");
+    int64_t v;
 
-    if (!sil_find_pin(s, req, seq, &n)) {
-        return;
+    if (!sil_find(s, req, seq, sig)) {
+        return false;
     }
-    msg = sil_reply(s, "ack", seq);
-    sil_put_pin(msg, sil_pin(s, n));
-    sil_send(s, msg);
+    if (sig->kind == SIG_PAD || sig->kind == SIG_LED) {
+        sil_error(s, seq, "not_drivable", "%s is driven through its board "
+                  "net, not directly", qdict_get_str(req, "id"));
+        return false;
+    }
+    if (sig->kind == SIG_CONN &&
+        s->board->desc->conns[sig->index].role != E200_BOARD_CONN_SIGNAL) {
+        sil_error(s, seq, "not_drivable", "%s is not a signal pin",
+                  qdict_get_str(req, "id"));
+        return false;
+    }
+    if (sig->kind == SIG_BUTTON) {
+        if (!sil_get_int(req, "value", &v) || v < 0 || v > 1) {
+            sil_error(s, seq, "bad_value", "a button takes value 0 "
+                      "(released) or 1 (pressed)");
+            return false;
+        }
+        drv->value = v;
+        return true;
+    }
+    if (sig->kind == SIG_POT) {
+        if (!sil_get_int(req, "value", &v) || v < 0 || v > 4095) {
+            sil_error(s, seq, "bad_value", "a potentiometer takes value 0 "
+                      "to 4095 (its travel)");
+            return false;
+        }
+        drv->value = v;
+        return true;
+    }
+    if (!mode) {
+        mode = value && qobject_type(value) == QTYPE_QNULL ? "release" :
+               "strong";
+    }
+    if (!strcmp(mode, "release")) {
+        drv->kind = E200_BOARD_DRIVE_NONE;
+        return true;
+    }
+    if (!strcmp(mode, "analog")) {
+        int64_t mv, uv;
+
+        if (sil_get_int(req, "uv", &uv)) {
+            /* microvolts as given */
+        } else if (sil_get_int(req, "mv", &mv)) {
+            uv = mv * 1000;
+        } else {
+            sil_error(s, seq, "bad_value", "an analog drive takes mv or uv");
+            return false;
+        }
+        if (uv < 0 || uv > sil_io_uv(s)) {
+            sil_error(s, seq, "out_of_range", "%" PRId64 " uV is outside 0 "
+                      "to %" PRId64 " uV, the I/O supply; inject it as the "
+                      "fault analog_out_of_range", uv, sil_io_uv(s));
+            return false;
+        }
+        drv->kind = E200_BOARD_DRIVE_ANALOG;
+        drv->uv = uv;
+        return true;
+    }
+    if (strcmp(mode, "strong") && strcmp(mode, "weak")) {
+        sil_error(s, seq, "bad_value", "mode is strong, weak, analog or "
+                  "release");
+        return false;
+    }
+    if (!sil_get_int(req, "value", &v) || v < 0 || v > 1) {
+        sil_error(s, seq, "bad_value", "a digital drive takes value 0 or 1");
+        return false;
+    }
+    drv->kind = strcmp(mode, "weak") ? E200_BOARD_DRIVE_STRONG :
+                E200_BOARD_DRIVE_WEAK;
+    drv->value = v;
+    return true;
 }
 
-static void sil_op_drive_gpio(E200SILState *s, const QDict *req, int64_t seq)
+static void sil_do_drive(E200SILState *s, const QDict *req, int64_t seq,
+                         bool reply)
 {
-    QObject *value = qdict_get(req, "level");
-    int64_t level, when;
-    unsigned n;
+    E200BoardDrive drv = { 0 };
+    Signal sig;
     QDict *msg;
 
-    if (!sil_find_pin(s, req, seq, &n)) {
+    if (!sil_parse_drive(s, req, seq, &sig, &drv)) {
         return;
     }
-    /* null lets go of the pin */
-    if (value && qobject_type(value) == QTYPE_QNULL) {
-        level = -1;
-    } else if (!sil_get_int(req, "level", &level) || level < 0 || level > 1) {
-        sil_error(s, seq, "bad_request", "level is not 0, 1 or null");
-        return;
+    switch (sig.kind) {
+    case SIG_BUTTON:
+        e200_board_press(s->board, sig.index, drv.value);
+        break;
+    case SIG_POT:
+        e200_board_set_pot(s->board, sig.index, drv.value);
+        break;
+    default:
+        e200_board_drive(s->board, sig.net, &drv);
+        break;
     }
-    if (!sil_when(s, req, seq, &when)) {
-        return;
-    }
-
-    if (when >= 0) {
-        if (!sil_defer(s, seq, when, SIL_OP_GPIO, n, level)) {
-            return;
-        }
-        msg = sil_reply(s, "ack", seq);
-        qdict_put_bool(msg, "scheduled", true);
-    } else {
-        bool contention = sil_apply_gpio(s, n, level);
-
-        msg = sil_reply(s, "ack", seq);
-        if (contention) {
+    if (reply) {
+        msg = sil_reply(s, "ACK", seq);
+        if (e200_board_contention(s->board, sig.net)) {
             qdict_put_bool(msg, "contention", true);
         }
+        sil_send(s, msg);
+    } else if (e200_board_contention(s->board, sig.net)) {
+        msg = sil_msg(s, "DIAG");
+        qdict_put_str(msg, "code", "contention");
+        qdict_put_int(msg, "ref", seq);
+        sil_put_net(s, msg, sig.net);
+        sil_emit(s, msg);
     }
+}
+
+static void sil_do_fault(E200SILState *s, const QDict *req, int64_t seq,
+                         bool reply)
+{
+    const char *name = qdict_get_try_str(req, "fault");
+    E200BoardFault f;
+    Signal sig;
+
+    if (!sil_find(s, req, seq, &sig)) {
+        return;
+    }
+    if (sig.kind == SIG_LED || sig.kind == SIG_BUTTON || sig.kind == SIG_POT) {
+        sil_error(s, seq, "bad_request", "faults go on nets, connector pins "
+                  "and pads");
+        return;
+    }
+    if (name && !strcmp(name, "analog_out_of_range")) {
+        E200BoardDrive drv = { .kind = E200_BOARD_DRIVE_ANALOG };
+        int64_t mv;
+
+        if (!sil_get_int(req, "mv", &mv)) {
+            sil_error(s, seq, "bad_value", "analog_out_of_range takes mv");
+            return;
+        }
+        drv.uv = mv * 1000;
+        e200_board_drive(s->board, sig.net, &drv);
+    } else if (!name || !e200_board_parse_fault(name, &f)) {
+        sil_error(s, seq, "bad_value", "fault is none, stuck_low, "
+                  "stuck_high, short_gnd, short_supply, open, contention or "
+                  "analog_out_of_range");
+        return;
+    } else if (f == E200_BOARD_FAULT_OPEN &&
+               s->board->desc->nets[sig.net].pad < 0) {
+        sil_error(s, seq, "bad_request", "open cuts a pad from its net; "
+                  "this net has no pad");
+        return;
+    } else {
+        e200_board_set_fault(s->board, sig.net, f);
+    }
+    if (reply) {
+        sil_send(s, sil_reply(s, "ACK", seq));
+    }
+}
+
+static void sil_do_sample(E200SILState *s, const QDict *req, int64_t seq)
+{
+    E200BoardState *b = s->board;
+    QList *adc = qlist_new();
+    QDict *msg;
+    Signal sig;
+    int i;
+
+    if (!sil_find(s, req, seq, &sig)) {
+        qobject_unref(adc);
+        return;
+    }
+    msg = sil_reply(s, "SAMPLE_RESULT", seq);
+    sil_put_net(s, msg, sig.net);
+    qdict_put_str(msg, "id", qdict_get_str(req, "id"));
+    if (sig.kind == SIG_LED) {
+        qdict_put_str(msg, "led", e200_board_led(b, sig.index) ? "on" : "off");
+    }
+    for (i = 0; i < b->analog_sinks->len; i++) {
+        E200BoardAnalogSink *a = &g_array_index(b->analog_sinks,
+                                                E200BoardAnalogSink, i);
+        int64_t uv = b->uv[a->net], ref = b->rail_uv[a->vref];
+        uint64_t max = (1ull << a->bits) - 1, code = 0;
+        QDict *one;
+
+        if (!e200_board_joined(b, a->net, sig.net)) {
+            continue;
+        }
+        if (uv > 0 && ref > 0) {
+            code = MIN((uint64_t)uv * (max + 1) / ref, max);
+        }
+        one = qdict_new();
+        qdict_put_str(one, "input", a->prop);
+        qdict_put_int(one, "code", code);
+        qdict_put_int(one, "bits", a->bits);
+        qdict_put_int(one, "vref_uv", ref);
+        if (uv < 0) {
+            qdict_put_bool(one, "undefined", true);
+        }
+        qlist_append(adc, one);
+    }
+    qdict_put(msg, "adc", adc);
     sil_send(s, msg);
 }
 
-static void sil_op_drive_analog(E200SILState *s, const QDict *req,
-                                int64_t seq)
+static void sil_op_timed(E200SILState *s, const QDict *req, int64_t seq,
+                         DeferKind kind)
 {
-    const char *name = qdict_get_try_str(req, "pin");
-    int64_t mv, when;
-    unsigned n;
-    QDict *msg;
+    E200BoardDrive drv;
+    Signal sig;
+    int64_t t;
 
-    if (!name) {
-        sil_error(s, seq, "bad_request", "drive_analog needs a pin");
+    if (!sil_when(s, req, seq, &t)) {
         return;
     }
-    for (n = 0; n < s->analogs->len; n++) {
-        E200SILAnalog *a = sil_analog(s, n);
-
-        if (!strcmp(name, a->name) || (a->net && !strcmp(name, a->net))) {
+    if (t < 0) {
+        switch (kind) {
+        case DEFER_DRIVE:
+            sil_do_drive(s, req, seq, true);
+            break;
+        case DEFER_FAULT:
+            sil_do_fault(s, req, seq, true);
+            break;
+        case DEFER_SAMPLE:
+            sil_do_sample(s, req, seq);
             break;
         }
-    }
-    if (n == s->analogs->len) {
-        sil_error(s, seq, "unknown_pin", "no analog input \"%s\"", name);
         return;
     }
-    if (!sil_get_int(req, "millivolts", &mv)) {
-        sil_error(s, seq, "bad_request", "millivolts is not an integer");
+    /* Check now what can be checked, so the error comes with the request */
+    if (kind == DEFER_DRIVE && !sil_parse_drive(s, req, seq, &sig, &drv)) {
         return;
     }
-    if (!sil_when(s, req, seq, &when)) {
+    if (kind != DEFER_DRIVE && !sil_find(s, req, seq, &sig)) {
         return;
     }
+    if (sil_defer(s, req, seq, t, kind) && kind != DEFER_SAMPLE) {
+        QDict *msg = sil_reply(s, "ACK", seq);
 
-    if (when >= 0) {
-        if (!sil_defer(s, seq, when, SIL_OP_ANALOG, n, mv)) {
-            return;
-        }
-        msg = sil_reply(s, "ack", seq);
         qdict_put_bool(msg, "scheduled", true);
-    } else {
-        bool clipped = sil_apply_analog(s, n, mv);
+        sil_send(s, msg);
+    }
+}
 
-        msg = sil_reply(s, "ack", seq);
-        if (clipped) {
-            qdict_put_bool(msg, "clipped", true);
+static void sil_put_signals(E200SILState *s, QDict *msg)
+{
+    const E200BoardDesc *d = s->board->desc;
+    static const char * const roles[] = {
+        [E200_BOARD_CONN_SIGNAL] = "signal",
+        [E200_BOARD_CONN_POWER] = "power",
+        [E200_BOARD_CONN_GND] = "gnd",
+        [E200_BOARD_CONN_NC] = "nc",
+        [E200_BOARD_CONN_BUS] = "bus",
+        [E200_BOARD_CONN_UNRESOLVED] = "unresolved",
+    };
+    QList *conns = qlist_new(), *nets = qlist_new(), *parts = qlist_new();
+    int i;
+
+    for (i = 0; i < d->num_conns; i++) {
+        QDict *c = qdict_new();
+
+        qdict_put_str(c, "id", d->conns[i].name);
+        qdict_put_str(c, "role", roles[d->conns[i].role]);
+        if (d->conns[i].net >= 0) {
+            qdict_put_str(c, "net", d->nets[d->conns[i].net].name);
+        }
+        qlist_append(conns, c);
+    }
+    for (i = 0; i < d->num_nets; i++) {
+        qlist_append_str(nets, d->nets[i].name);
+    }
+    for (i = 0; i < d->num_buttons; i++) {
+        QDict *p = qdict_new();
+
+        sil_put_fmt(p, "id", "part:%s", d->buttons[i].name);
+        qdict_put_str(p, "kind", "button");
+        qdict_put_str(p, "net", d->nets[d->buttons[i].net].name);
+        qlist_append(parts, p);
+    }
+    for (i = 0; i < d->num_pots; i++) {
+        QDict *p = qdict_new();
+
+        sil_put_fmt(p, "id", "part:%s", d->pots[i].name);
+        qdict_put_str(p, "kind", "pot");
+        qdict_put_str(p, "net", d->nets[d->pots[i].net].name);
+        qlist_append(parts, p);
+    }
+    for (i = 0; i < d->num_leds; i++) {
+        QDict *p = qdict_new();
+
+        sil_put_fmt(p, "id", "led:%s", d->leds[i].name);
+        qdict_put_str(p, "kind", "led");
+        qdict_put_str(p, "net", d->nets[d->leds[i].net].name);
+        qdict_put_str(p, "color", d->leds[i].color);
+        qlist_append(parts, p);
+    }
+    qdict_put(msg, "conns", conns);
+    qdict_put(msg, "nets", nets);
+    qdict_put(msg, "parts", parts);
+}
+
+static void sil_send_sync(E200SILState *s, const char *stopped)
+{
+    QDict *msg;
+
+    if (s->batch && s->batched->len) {
+        QList *edges = qlist_new();
+        int i;
+
+        msg = sil_msg(s, "EDGE_BATCH");
+        for (i = 0; i < s->batched->len; i++) {
+            qlist_append(edges, g_array_index(s->batched, QDict *, i));
+        }
+        g_array_set_size(s->batched, 0);
+        qdict_put(msg, "edges", edges);
+        sil_send(s, msg);
+    }
+    msg = sil_msg(s, "SYNC");
+    s->sync_seq = qdict_get_int(msg, "seq");
+    qdict_put_int(msg, "boundary", s->boundary_count);
+    qdict_put_int(msg, "events", s->events);
+    if (stopped) {
+        qdict_put_str(msg, "stopped", stopped);
+    }
+    s->events = 0;
+    sil_send(s, msg);
+    if (s->sync_timeout_ms) {
+        timer_mod(&s->sync_timeout,
+                  qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + s->sync_timeout_ms);
+    }
+}
+
+static void sil_sync_timeout(void *opaque)
+{
+    E200SILState *s = opaque;
+
+    /* The machine stays stopped: lockstep never goes on by itself */
+    sil_error(s, s->sync_seq, "timeout", "no CONTINUE for SYNC %" PRId64
+              " in %u ms; the machine stays stopped", s->sync_seq,
+              s->sync_timeout_ms);
+}
+
+static void sil_release_plant(E200SILState *s)
+{
+    const E200BoardDesc *d = s->board->desc;
+    E200BoardDrive none = { .kind = E200_BOARD_DRIVE_NONE };
+    E200SILDeferred *q, *next;
+    int i;
+
+    QTAILQ_FOREACH_SAFE(q, &s->deferred, next, next) {
+        QTAILQ_REMOVE(&s->deferred, q, next);
+        qobject_unref(q->req);
+        g_free(q);
+    }
+    s->num_deferred = 0;
+    timer_del(&s->deferred_timer);
+    for (i = 0; i < d->num_nets; i++) {
+        if (s->board->ext[i].kind != E200_BOARD_DRIVE_NONE) {
+            e200_board_drive(s->board, i, &none);
+        }
+        if (s->board->fault[i] != E200_BOARD_FAULT_NONE) {
+            e200_board_set_fault(s->board, i, E200_BOARD_FAULT_NONE);
         }
     }
+}
+
+static void sil_op_hello(E200SILState *s, const QDict *req, int64_t seq)
+{
+    const E200BoardDesc *d = s->board->desc;
+    const char *mode = qdict_get_try_str(req, "mode");
+    const char *observe = qdict_get_try_str(req, "observe");
+    const char *str;
+    int64_t quantum = 1000000, ver;
+    QDict *msg, *tb;
+    QList *unsupported;
+
+    if (s->running) {
+        sil_error(s, seq, "busy", "the machine runs to a boundary");
+        return;
+    }
+    if (!sil_get_int(req, "version", &ver) || ver != E200_SIL_VERSION) {
+        sil_error(s, seq, "version_mismatch", "this QEMU speaks protocol "
+                  "version %d", E200_SIL_VERSION);
+        return;
+    }
+    str = qdict_get_try_str(req, "board");
+    if (str && strcmp(str, d->board)) {
+        sil_error(s, seq, "board_mismatch", "this is %s, not %s", d->board,
+                  str);
+        return;
+    }
+    str = qdict_get_try_str(req, "rev");
+    if (str && strcmp(str, d->rev)) {
+        sil_error(s, seq, "board_mismatch", "this is Rev. %s, not %s",
+                  d->rev, str);
+        return;
+    }
+    str = qdict_get_try_str(req, "soc");
+    if (str && strcmp(str, s->soc)) {
+        sil_error(s, seq, "board_mismatch", "this is %s, not %s", s->soc,
+                  str);
+        return;
+    }
+    str = qdict_get_try_str(req, "map_hash");
+    if (str ? strcmp(str, s->map_hash) : s->strict) {
+        sil_error(s, seq, "map_mismatch", "the netlist of this board has "
+                  "hash %s%s", s->map_hash, str ? "" :
+                  "; strict mode needs map_hash");
+        return;
+    }
+    if (!mode) {
+        mode = s->strict ? "lockstep" : "free";
+    }
+    if (strcmp(mode, "lockstep") && strcmp(mode, "free")) {
+        sil_error(s, seq, "bad_request", "mode is lockstep or free");
+        return;
+    }
+    if (s->strict && strcmp(mode, "lockstep")) {
+        sil_error(s, seq, "bad_request", "strict mode runs in lockstep only");
+        return;
+    }
+    if (qdict_haskey(req, "quantum_ns") &&
+        (!sil_get_int(req, "quantum_ns", &quantum) || quantum <= 0)) {
+        sil_error(s, seq, "bad_request", "quantum_ns is above 0");
+        return;
+    }
+    if (observe && strcmp(observe, "events") && strcmp(observe, "batch")) {
+        sil_error(s, seq, "bad_request", "observe is events or batch");
+        return;
+    }
+    if (observe && !strcmp(observe, "batch") && strcmp(mode, "lockstep")) {
+        sil_error(s, seq, "bad_request", "EDGE_BATCH comes before each SYNC, "
+                  "so batch needs lockstep");
+        return;
+    }
+
+    s->mode = strcmp(mode, "lockstep") ? E200_SIL_FREE : E200_SIL_LOCKSTEP;
+    s->quantum_ns = quantum;
+    s->batch = observe && !strcmp(observe, "batch");
+    s->ready = true;
+    if (s->mode == E200_SIL_LOCKSTEP && runstate_is_running()) {
+        vm_stop(RUN_STATE_PAUSED);
+    }
+
+    msg = sil_reply(s, "READY", seq);
+    qdict_put_str(msg, "session", s->session);
+    qdict_put_str(msg, "soc", s->soc);
+    qdict_put_str(msg, "machine", s->machine ?: "");
+    qdict_put_str(msg, "board", d->board);
+    qdict_put_str(msg, "rev", d->rev);
+    qdict_put_str(msg, "source", d->source);
+    qdict_put_str(msg, "map_hash", s->map_hash);
+    qdict_put_str(msg, "codec", s->codec->name);
+    qdict_put_str(msg, "mode", mode);
+    qdict_put_int(msg, "quantum_ns", quantum);
+    qdict_put_bool(msg, "strict", s->strict);
+    qdict_put_str(msg, "observe", s->batch ? "batch" : "events");
+    tb = qdict_new();
+    qdict_put_str(tb, "unit", "ns");
+    qdict_put_str(tb, "clock", "virtual");
+    qdict_put_bool(tb, "icount", icount_enabled());
+    if (icount_enabled()) {
+        qdict_put_int(tb, "ns_per_insn", icount_to_ns(1));
+    }
+    qdict_put(msg, "timebase", tb);
+    qdict_put_int(msg, "io_mv", s->board->io_mv);
+    qdict_put_int(msg, "max_line", E200_SIL_MAX_LINE);
+    qdict_put_int(msg, "max_deferred", E200_SIL_MAX_DEFERRED);
+    qdict_put(msg, "features",
+              sil_str_list(sil_features, ARRAY_SIZE(sil_features)));
+    unsupported = qlist_new();
+    {
+        QDict *u = qdict_new();
+
+        qdict_put_str(u, "type", "PWM_CONFIG");
+        qdict_put_str(u, "reason", "no timer or PWM output is modelled at "
+                      "the pins yet; use the edge OBSERVE events of a GPIO");
+        qlist_append(unsupported, u);
+    }
+    qdict_put(msg, "unsupported", unsupported);
+    sil_put_signals(s, msg);
     sil_send(s, msg);
+
+    if (s->mode == E200_SIL_LOCKSTEP) {
+        s->boundary = sil_now();
+        sil_send_sync(s, NULL);
+    } else if (!runstate_is_running() && runstate_check(RUN_STATE_PRELAUNCH)) {
+        vm_start();
+    }
 }
 
 static void sil_op_reset(E200SILState *s, const QDict *req, int64_t seq)
 {
-    int64_t when;
-    QDict *msg;
-
-    if (!sil_when(s, req, seq, &when)) {
+    if (qdict_haskey(req, "t")) {
+        sil_error(s, seq, "bad_request", "RESET applies at once, at a "
+                  "boundary in lockstep");
         return;
     }
-    if (when >= 0) {
-        if (!sil_defer(s, seq, when, SIL_OP_RESET, 0, 0)) {
-            return;
-        }
-        msg = sil_reply(s, "ack", seq);
-        qdict_put_bool(msg, "scheduled", true);
-    } else {
-        qemu_system_reset_request(SHUTDOWN_CAUSE_HOST_QMP_SYSTEM_RESET);
-        msg = sil_reply(s, "ack", seq);
+    if (s->running || s->reset_pending) {
+        sil_error(s, seq, "busy", "the machine runs to a boundary or resets");
+        return;
     }
-    sil_send(s, msg);
+    /* The plant goes back to nothing plugged in, then the board resets */
+    sil_release_plant(s);
+    s->reset_pending = true;
+    s->reset_seq = seq;
+    qemu_system_reset_request(SHUTDOWN_CAUSE_HOST_QMP_SYSTEM_RESET);
 }
 
-/* advance_time and run_until: answered when the machine has stopped again */
-static void sil_op_run(E200SILState *s, const QDict *req, int64_t seq,
-                       bool until)
+static void sil_op_continue(E200SILState *s, const QDict *req, int64_t seq)
 {
-    int64_t now = sil_now();
-    int64_t target;
+    int64_t now = sil_now(), ref, target;
 
-    if (!s->deterministic) {
-        sil_error(s, seq, "wrong_mode", "virtual time is stepped in the "
-                  "deterministic time mode only");
+    if (s->mode != E200_SIL_LOCKSTEP) {
+        sil_error(s, seq, "wrong_mode", "CONTINUE is for lockstep mode");
         return;
     }
-    if (s->run_pending) {
-        sil_error(s, seq, "busy", "request %" PRId64 " is still running",
-                  s->run_seq);
+    if (s->running) {
+        sil_error(s, seq, "busy", "the machine runs to a boundary");
         return;
     }
-    if (until) {
-        if (!sil_get_int(req, "until_ns", &target)) {
-            sil_error(s, seq, "bad_request", "until_ns is not an integer");
-            return;
-        }
-        if (target < now) {
-            sil_error(s, seq, "late", "until_ns %" PRId64 " is before now, %"
-                      PRId64, target, now);
-            return;
-        }
-    } else {
-        if (!sil_get_int(req, "delta_ns", &target) || target < 0 ||
-            target > INT64_MAX - now) {
-            sil_error(s, seq, "bad_request", "delta_ns is not an integer "
-                      "from 0 up");
-            return;
-        }
-        target += now;
+    if (!sil_get_int(req, "ref", &ref) || ref != s->sync_seq) {
+        sil_error(s, seq, "bad_ref", "CONTINUE answers SYNC %" PRId64,
+                  s->sync_seq);
+        return;
     }
-
-    s->run_pending = true;
-    s->run_seq = seq;
-    s->run_target = target;
+    target = now + s->quantum_ns;
+    if (qdict_haskey(req, "until") &&
+        (!sil_get_int(req, "until", &target) || target < now)) {
+        sil_error(s, seq, "late", "until is not a time from now, %" PRId64,
+                  now);
+        return;
+    }
+    timer_del(&s->sync_timeout);
+    s->boundary = target;
+    s->boundary_count++;
+    if (target == now) {
+        sil_send_sync(s, NULL);
+        return;
+    }
+    s->running = true;
     timer_mod_ns(&s->run_timer, target);
     vm_start();
 }
@@ -611,13 +1112,12 @@ static void sil_run_timer(void *opaque)
     /*
      * vm_stop() waits for the timers of the virtual clock to be done, so
      * it is not for a timer of that clock: the main loop stops the machine
-     * instead. Until it gets there no instruction may run, or the machine
-     * would stop past the time asked for. With -icount this timer runs in
-     * the CPU's thread while the CPU executes, and the CPU leaves its loop
-     * at once. While the CPU sleeps it runs in the main loop, where
-     * another timer for the same time, the tick of an RTOS for one, can
-     * wake the CPU up: so the CPUs are paused here.
-     * The answer is sent once the machine has stopped: sil_vm_state().
+     * instead, and no instruction may run until it does. With -icount
+     * this timer runs in the CPU's thread at the instruction the time is
+     * reached, and the CPU leaves its loop at once; while the CPU sleeps
+     * it runs in the main loop, where another timer for the same time can
+     * wake the CPU up, so the CPUs are paused here. The SYNC goes once the
+     * machine has stopped: sil_vm_state().
      */
     CPU_FOREACH(cpu) {
         cpu_pause(cpu);
@@ -630,31 +1130,30 @@ static void sil_run_timer(void *opaque)
 static void sil_vm_state(void *opaque, bool running, RunState state)
 {
     E200SILState *s = opaque;
-    QDict *msg;
 
-    if (running || !s->run_pending) {
+    if (running || !s->running) {
         return;
     }
-    s->run_pending = false;
+    s->running = false;
     timer_del(&s->run_timer);
-    if (sil_now() >= s->run_target) {
-        msg = sil_reply(s, "ack", s->run_seq);
+    if (sil_now() >= s->boundary) {
+        sil_send_sync(s, NULL);
     } else {
         /* Something else stopped the machine first */
-        msg = sil_reply(s, "stopped", s->run_seq);
-        qdict_put_str(msg, "runstate", RunState_str(state));
+        s->boundary = sil_now();
+        sil_send_sync(s, RunState_str(state));
     }
-    sil_send(s, msg);
 }
 
-static void sil_handle_request(E200SILState *s, const QDict *req)
+static void sil_frame(E200SILState *s, QDict *req, const char *error)
 {
-    const char *op, *session;
+    const char *type;
     int64_t v, seq;
-    size_t i;
 
     if (!req) {
-        sil_error(s, -1, "bad_json", "the line is not a JSON object");
+        sil_error(s, -1, error, "%s", !strcmp(error, "line_too_long") ?
+                  "a frame has at most 65536 bytes" :
+                  "the frame is not a JSON object");
         return;
     }
     if (!sil_get_int(req, "seq", &seq) || seq < 0) {
@@ -668,64 +1167,40 @@ static void sil_handle_request(E200SILState *s, const QDict *req)
     }
     s->last_seq = seq;
     if (!sil_get_int(req, "v", &v) || v != E200_SIL_VERSION) {
-        sil_error(s, seq, "bad_version", "this bridge speaks version %d",
-                  E200_SIL_VERSION);
+        sil_error(s, seq, "version_mismatch", "this QEMU speaks protocol "
+                  "version %d", E200_SIL_VERSION);
         return;
     }
-    session = qdict_get_try_str(req, "session");
-    if (qdict_haskey(req, "session") &&
-        (!session || strcmp(session, s->session))) {
-        sil_error(s, seq, "bad_session", "this session is \"%s\"",
-                  s->session);
+    type = qdict_get_try_str(req, "type");
+    if (!type) {
+        sil_error(s, seq, "bad_request", "the request has no type");
         return;
     }
-    op = qdict_get_try_str(req, "op");
-    if (!op) {
-        sil_error(s, seq, "bad_request", "the request has no op");
-        return;
-    }
-
-    if (!strcmp(op, "hello")) {
+    if (!strcmp(type, "HELLO")) {
         sil_op_hello(s, req, seq);
-    } else if (!strcmp(op, "capabilities")) {
-        QDict *msg = sil_reply(s, "ack", seq);
-
-        sil_put_capabilities(s, msg);
-        sil_send(s, msg);
-    } else if (!strcmp(op, "read_gpio")) {
-        sil_op_read_gpio(s, req, seq);
-    } else if (!strcmp(op, "drive_gpio")) {
-        sil_op_drive_gpio(s, req, seq);
-    } else if (!strcmp(op, "drive_analog")) {
-        sil_op_drive_analog(s, req, seq);
-    } else if (!strcmp(op, "advance_time")) {
-        sil_op_run(s, req, seq, false);
-    } else if (!strcmp(op, "run_until")) {
-        sil_op_run(s, req, seq, true);
-    } else if (!strcmp(op, "reset")) {
-        sil_op_reset(s, req, seq);
-    } else {
-        for (i = 0; i < ARRAY_SIZE(sil_unsupported); i++) {
-            if (!strcmp(op, sil_unsupported[i])) {
-                sil_error(s, seq, "unsupported", "this bridge does not do "
-                          "\"%s\"", op);
-                return;
-            }
-        }
-        sil_error(s, seq, "unknown_op", "no op \"%s\"", op);
-    }
-}
-
-static void sil_handle_line(E200SILState *s, const char *line)
-{
-    QObject *obj;
-
-    if (line[strspn(line, " \t\r")] == '\0') {
         return;
     }
-    obj = qobject_from_json(line, NULL);
-    sil_handle_request(s, qobject_to(QDict, obj));
-    qobject_unref(obj);
+    if (!s->ready) {
+        sil_error(s, seq, "not_ready", "say HELLO first");
+        return;
+    }
+    if (!strcmp(type, "DRIVE")) {
+        sil_op_timed(s, req, seq, DEFER_DRIVE);
+    } else if (!strcmp(type, "FAULT")) {
+        sil_op_timed(s, req, seq, DEFER_FAULT);
+    } else if (!strcmp(type, "SAMPLE")) {
+        sil_op_timed(s, req, seq, DEFER_SAMPLE);
+    } else if (!strcmp(type, "RESET")) {
+        sil_op_reset(s, req, seq);
+    } else if (!strcmp(type, "CONTINUE")) {
+        sil_op_continue(s, req, seq);
+    } else if (!strcmp(type, "PWM_CONFIG") || !strcmp(type, "EDGE_BATCH")) {
+        sil_error(s, seq, "unsupported", "%s comes from QEMU; PWM_CONFIG "
+                  "needs a timer output model, which this QEMU has not",
+                  type);
+    } else {
+        sil_error(s, seq, "unknown_type", "no message type \"%s\"", type);
+    }
 }
 
 static int sil_can_receive(void *opaque)
@@ -736,26 +1211,8 @@ static int sil_can_receive(void *opaque)
 static void sil_receive(void *opaque, const uint8_t *buf, int size)
 {
     E200SILState *s = opaque;
-    int i;
 
-    for (i = 0; i < size; i++) {
-        if (buf[i] != '\n') {
-            if (s->line->len < SIL_MAX_LINE) {
-                g_string_append_c(s->line, buf[i]);
-            } else {
-                s->overflow = true;
-            }
-            continue;
-        }
-        if (s->overflow) {
-            sil_error(s, -1, "line_too_long", "a line has at most %d bytes",
-                      SIL_MAX_LINE);
-        } else {
-            sil_handle_line(s, s->line->str);
-        }
-        g_string_truncate(s->line, 0);
-        s->overflow = false;
-    }
+    s->codec->receive(s, buf, size, sil_frame);
 }
 
 static void sil_event(void *opaque, QEMUChrEvent event)
@@ -773,87 +1230,85 @@ static void sil_event(void *opaque, QEMUChrEvent event)
         g_string_truncate(s->line, 0);
         s->overflow = false;
         s->connected = true;
+        s->ready = false;
         break;
     case CHR_EVENT_CLOSED:
         s->connected = false;
+        s->ready = false;
+        timer_del(&s->sync_timeout);
         /*
-         * What the harness put on the pins stays there, and so do the
-         * requests that wait for their time. A run it started ends here.
+         * Unplugging the harness lets go of everything it put on the
+         * board. A machine in lockstep or strict mode stays stopped
+         * until a harness says HELLO again.
          */
-        if (s->run_pending) {
-            s->run_pending = false;
+        if (s->running) {
+            s->running = false;
             timer_del(&s->run_timer);
+        }
+        if ((s->mode == E200_SIL_LOCKSTEP || s->strict) &&
+            runstate_is_running()) {
             vm_stop(RUN_STATE_PAUSED);
         }
+        sil_release_plant(s);
         break;
     default:
         break;
     }
 }
 
-int e200_sil_add_pin(E200SILState *s, const char *name, const char *net,
-                     qemu_irq drive, bool level)
-{
-    E200SILPin pin = {
-        .name = g_strdup(name),
-        .net = g_strdup(net),
-        .drive = drive,
-        .level = level,
-        .driven = -1,
-    };
-
-    assert(!qdev_is_realized(DEVICE(s)));
-    g_array_append_val(s->pins, pin);
-    return s->pins->len - 1;
-}
-
-void e200_sil_add_analog(E200SILState *s, const char *name, const char *net,
-                         Object *obj, const char *prop, unsigned bits,
-                         unsigned vref_mv)
-{
-    E200SILAnalog analog = {
-        .name = g_strdup(name),
-        .net = g_strdup(net),
-        .obj = obj,
-        .prop = g_strdup(prop),
-        .bits = bits,
-        .vref_mv = vref_mv,
-    };
-
-    assert(!qdev_is_realized(DEVICE(s)));
-    assert(bits > 0 && bits < 32 && vref_mv > 0);
-    g_array_append_val(s->analogs, analog);
-}
-
-static void sil_reset_hold(Object *obj, ResetType type)
+/* Every device has its reset values by now, and the nets are resolved */
+static void sil_reset_exit(Object *obj, ResetType type)
 {
     E200SILState *s = E200_SIL(obj);
+    const E200BoardDesc *d;
+    QList *sigs;
+    QDict *msg;
+    int i;
 
-    /* The pins and the inputs are the outside world: they stay */
-    if (s->connected) {
-        sil_send(s, sil_msg(s, "reset"));
+    if (!s->ready || !s->connected) {
+        s->reset_pending = false;
+        return;
     }
+    msg = sil_reply(s, "RESET_DONE", s->reset_pending ? s->reset_seq : -1);
+    qdict_put_str(msg, "cause", s->reset_pending ? "harness" : "machine");
+    s->reset_pending = false;
+    d = s->board->desc;
+    sigs = qlist_new();
+    for (i = 0; i < d->num_nets; i++) {
+        QDict *n = qdict_new();
+
+        sil_put_net(s, n, i);
+        qlist_append(sigs, n);
+    }
+    qdict_put(msg, "signals", sigs);
+    sil_send(s, msg);
 }
 
 static void sil_realize(DeviceState *dev, Error **errp)
 {
     E200SILState *s = E200_SIL(dev);
-    unsigned i;
 
     if (!qemu_chr_fe_backend_connected(&s->chr)) {
         error_setg(errp, "e200-sil-bridge needs a chardev");
         return;
     }
-    /* The arrays do not grow any more, so the lines can point into them */
-    qdev_init_gpio_in_named(dev, sil_pin_in, E200_SIL_PIN_IN, s->pins->len);
-    for (i = 0; i < s->pins->len; i++) {
-        qdev_init_gpio_out(dev, &sil_pin(s, i)->out, 1);
+    if (!s->board || !s->board->desc) {
+        error_setg(errp, "e200-sil-bridge needs the board's nets");
+        return;
     }
-
+    s->leds = g_new0(bool, MAX(s->board->desc->num_leds, 1));
+    e200_board_add_observer(s->board, sil_board_event, s);
+    e200_board_add_observer(s->board, sil_led_event, s);
     timer_init_ns(&s->deferred_timer, QEMU_CLOCK_VIRTUAL, sil_deferred_timer,
                   s);
     timer_init_ns(&s->run_timer, QEMU_CLOCK_VIRTUAL, sil_run_timer, s);
+    timer_init_ms(&s->sync_timeout, QEMU_CLOCK_REALTIME, sil_sync_timeout, s);
     s->vmstate = qemu_add_vm_change_state_handler(sil_vm_state, s);
+    if (s->strict) {
+        /* No instruction runs before the harness says so */
+        autostart = 0;
+        s->mode = E200_SIL_LOCKSTEP;
+    }
     qemu_chr_fe_set_handlers(&s->chr, sil_can_receive, sil_receive, sil_event,
                              NULL, s, NULL, true);
 }
@@ -862,11 +1317,12 @@ static void sil_init(Object *obj)
 {
     E200SILState *s = E200_SIL(obj);
 
-    s->pins = g_array_new(false, true, sizeof(E200SILPin));
-    s->analogs = g_array_new(false, true, sizeof(E200SILAnalog));
+    s->codec = &e200_sil_json_lines;
     s->line = g_string_new(NULL);
     s->session = g_strdup("");
     s->last_seq = -1;
+    s->sync_seq = -1;
+    s->batched = g_array_new(false, false, sizeof(QDict *));
     QTAILQ_INIT(&s->deferred);
 }
 
@@ -877,8 +1333,14 @@ static const VMStateDescription sil_vmstate = {
 
 static const Property sil_properties[] = {
     DEFINE_PROP_CHR("chardev", E200SILState, chr),
-    /* The name of the machine, for the capabilities */
+    DEFINE_PROP_LINK("board", E200SILState, board, TYPE_E200_BOARD,
+                     E200BoardState *),
+    DEFINE_PROP_STRING("soc", E200SILState, soc),
+    /* The name of the machine, for READY */
     DEFINE_PROP_STRING("machine", E200SILState, machine),
+    DEFINE_PROP_STRING("map-hash", E200SILState, map_hash),
+    DEFINE_PROP_BOOL("strict", E200SILState, strict, false),
+    DEFINE_PROP_UINT32("sync-timeout-ms", E200SILState, sync_timeout_ms, 0),
     DEFINE_PROP_UINT32("rejected", E200SILState, rejected, 0),
 };
 
@@ -887,12 +1349,12 @@ static void sil_class_init(ObjectClass *klass, const void *data)
     DeviceClass *dc = DEVICE_CLASS(klass);
     ResettableClass *rc = RESETTABLE_CLASS(klass);
 
-    dc->desc = "e200 software-in-the-loop I/O bridge (e200 fork)";
+    dc->desc = "e200 software-in-the-loop harness interface (e200 fork)";
     dc->realize = sil_realize;
     dc->vmsd = &sil_vmstate;
-    /* The board builds it: it has to be told the pins */
+    /* The board builds it: it has to be given the board's nets */
     dc->user_creatable = false;
-    rc->phases.hold = sil_reset_hold;
+    rc->phases.exit = sil_reset_exit;
     device_class_set_props(dc, sil_properties);
 }
 

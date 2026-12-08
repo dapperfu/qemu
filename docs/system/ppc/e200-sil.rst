@@ -1,258 +1,318 @@
 .. SPDX-License-Identifier: GPL-2.0-or-later
 
-e200 software-in-the-loop bridge (``devkit-mpc5744p``)
-======================================================
+e200 software-in-the-loop harness interface
+===========================================
 
 This page belongs to the e200 fork of QEMU and is not an upstream QEMU
 document.
 
-The ``devkit-mpc5744p`` machine can give a test harness outside QEMU the
-pins of the MPC5744P: the harness puts levels on the pads and millivolts
-on the analog inputs, is told when a pad changes, and can step virtual
-time. The firmware under test runs unchanged. It still has to configure a
-pad as an input to see a level, and to start a conversion to see a
-voltage.
+The DEVKIT machines (:doc:`devkit-mpc5744p`, ``devkit-mpc5748g``) can give
+a test harness outside QEMU the board's external signals: a plant model or
+a test runner plays what is plugged into the board. It drives and samples
+the nets at the connector pins, presses the board's buttons, turns its
+potentiometer, injects faults, and steps virtual time in lock with the
+machine. The firmware under test runs unchanged.
 
-The bridge is apart from QMP, which keeps managing the machine, and from
-qtest, which is for testing the device models and not for use with a
-running firmware.
+The harness never touches guest memory or the chip's registers. What it
+drives goes through the board's nets to the pads, and the SIUL2 decides
+from the pad's configuration (MSCR, IMCR) what the firmware reads; what
+the firmware does reaches the harness the same way back. QMP keeps
+managing the machine and qtest stays the tool for testing the device
+models; neither is this protocol.
+
+The model in layers
+-------------------
+
+``MCU pads``
+  The SIUL2 (``hw/gpio/mpc57xx_siul2.c``) knows each pad from the
+  reference manual's pin table: its package pin, its functions, whether
+  it is input only. It tells the board what the pad drives (output
+  buffer, GPIO level or a module that owns the pad, pull, input buffer)
+  and takes back the level of the net.
+
+``Board nets``
+  ``hw/misc/e200_board.c`` holds the board's netlist, transcribed from the
+  schematic of one board revision (``plans/devkit-*-nets.tsv``): which
+  pad and which connector pins are on each net, the LEDs, buttons,
+  potentiometers, transceivers, level translators and jumpers. The links
+  that conduct with the jumpers as they are join nets into nodes; each
+  node is resolved from what is on it (see `Resolution`_).
+
+``Harness``
+  ``hw/misc/e200_sil.c`` speaks the protocol below on a chardev, on the
+  board nets only.
+
+A firmware write goes MMIO, SIUL2 (MSCR, GPDO), pad drive, board node,
+OBSERVE. A harness DRIVE goes board node, pad level, SIUL2 (input buffer,
+IMCR), GPDI or the external interrupt logic, and the firmware.
 
 Starting it
 -----------
 
-The bridge is on the chardev that the ``sil`` machine property names::
+The interface is on the chardev that the ``sil`` machine property names::
 
-  qemu-system-ppc -M devkit-mpc5744p,sil=sil \
+  qemu-system-ppc -M devkit-mpc5744p,sil=sil,sil-strict=on \
       -chardev socket,id=sil,path=/tmp/sil.sock,server=on,wait=off \
-      -icount shift=4,sleep=off -S -display none -kernel firmware.elf
+      -icount shift=4,sleep=off -display none -kernel firmware.elf
 
-Any chardev will do; a Unix or a TCP socket is the usual one. One harness
-is connected at a time. ``-icount`` makes virtual time a count of executed
-instructions, which is what makes a run repeatable (see `Time`_), and
-``-S`` keeps the firmware from starting before the harness is there.
+Any chardev will do; a Unix socket is the usual one. One harness is
+connected at a time.
 
-Messages
---------
+``sil-strict=on``
+  The machine does not start until a harness has said HELLO with the
+  netlist hash of this board and its first CONTINUE; it runs in lockstep
+  only; and it stops when the harness goes away. A run therefore never
+  goes on with levels that nobody put on the pins. Conformance tests use
+  strict mode.
 
-Each message is one JSON object on a line of its own, in both directions.
-A line holds at most 65536 bytes.
+``sil-sync-timeout-ms=N``
+  An ERROR ``timeout`` when the harness leaves a SYNC unanswered this
+  long, in host time. The machine stays stopped: lockstep never goes on
+  by itself. Host time decides nothing the guest can see.
 
-Every request has:
+``-icount shift=N,sleep=off``
+  Makes virtual time a count of executed instructions, which is what
+  makes a lockstep run repeatable.
+
+Framing
+-------
+
+The codec is JSON Lines (``E200SILCodec`` keeps the encoding apart from
+what messages mean, so that another one can be added). Each message is one
+JSON object on a line of its own, in UTF-8, ended by a line feed, at most
+65536 bytes with the line feed. A longer line is dropped whole and
+answered with ERROR ``line_too_long``; a line that is not a JSON object
+with ERROR ``bad_json``.
+
+Every message has:
 
 ``v``
-  The version of the protocol, ``1``.
+  The protocol version, 2. Any other value is ERROR ``version_mismatch``.
+
+``type``
+  The message type, in capitals.
 
 ``seq``
-  An integer from 0 up that grows with every request of a connection.
+  An integer that grows with every message of a connection, in each
+  direction. QEMU's count from 0; the harness's have to grow (ERROR
+  ``bad_seq``).
 
-``op``
-  What is asked for.
+``t``
+  From QEMU, the virtual time in nanoseconds (``QEMU_CLOCK_VIRTUAL``) at
+  which the message was sent. From the harness, on DRIVE, FAULT and
+  SAMPLE, the virtual time at which the request takes effect (now if it
+  is left out); a time in the past is ERROR ``late``.
 
-``session`` (optional)
-  The session, as the bridge names it in its messages. A request for
-  another session is refused.
+``ref``
+  On answers, the ``seq`` of the request; ``null`` for a line that had no
+  usable ``seq``.
 
-``time_ns`` (optional, see the requests)
-  The virtual time at which the request takes effect. Without it the
-  request takes effect at once.
+Ordering
+  Requests take effect in the order of their ``t``, and those for the same
+  time in the order of their ``seq``. QEMU's messages for the same ``t``
+  are in the order of their ``seq``. One change can change several nets:
+  their OBSERVEs come in the order of the board's netlist. With
+  ``-icount`` the same requests give the same messages at the same times
+  in every run.
 
-Every message of the bridge has ``v``, ``session``, a ``seq`` of its own
-that counts the messages of the connection from 0, ``time_ns``, the
-virtual time in nanoseconds at which it was sent, and ``event``. An
-answer to a request also has ``reply_to``, the ``seq`` of that request.
+Signals
+-------
 
-A connection starts a session with a new name; ``seq`` starts again in
-both directions. The bridge sends nothing until it is asked.
+``J1-2``
+  A connector pin, by connector and pin number as the schematic has them.
+  Only pins with the role ``signal`` take DRIVE.
 
-Every request is answered, by an ``ack`` or by an ``error``. Nothing is
-dropped silently and nothing is reordered: requests take effect in the
-order of their ``time_ns``, and those for the same time in the order they
-were sent. Messages of the bridge for the same ``time_ns`` are in the
-order of their ``seq``.
+``net:NAME``
+  A board net, by the schematic's net label.
 
-Requests
+``pad:PA3``
+  An MCU pad, to SAMPLE and FAULT (``open``), never to DRIVE: a pad is
+  driven through its net.
+
+``part:SW1``, ``part:RV1``
+  A button (DRIVE ``value`` 1 pressed, 0 released) or a potentiometer
+  (``value`` 0 to 4095, its travel).
+
+``led:D7-red``
+  An LED, to SAMPLE and OBSERVE.
+
+Messages of the harness
+-----------------------
+
+``HELLO``
+  ``version`` (2), and to check what QEMU has: ``board``, ``rev``,
+  ``soc``, ``map_hash`` (the first 16 hex digits of the SHA-256 of the
+  board's netlist TSV; strict mode requires it). ``mode`` is ``free`` or
+  ``lockstep``, ``quantum_ns`` the step of lockstep (1 ms by default),
+  ``observe`` is ``events`` or ``batch`` (lockstep only). A HELLO that
+  does not fit is refused with ``version_mismatch``, ``board_mismatch``
+  or ``map_mismatch`` and has no effect. QEMU answers READY.
+
+``RESET``
+  At once (at a boundary in lockstep): QEMU lets go of everything the
+  harness put on the board (drives, faults, requests waiting for their
+  time), resets the machine and answers RESET_DONE.
+
+``DRIVE``
+  ``id``, and ``value`` 0 or 1 with ``mode`` ``strong`` (default) or
+  ``weak``; ``mode`` ``analog`` with ``mv`` or ``uv``, from 0 to the
+  I/O supply (ERROR ``out_of_range`` beyond); ``value`` null or ``mode``
+  ``release`` lets go. ACK, with ``contention`` when the net now has
+  drivers that disagree, or ``scheduled`` for a later ``t``.
+
+``SAMPLE``
+  ``id``; SAMPLE_RESULT now, or at ``t``.
+
+``FAULT``
+  ``id`` and ``fault``: ``stuck_low``, ``stuck_high`` (overrides every
+  driver), ``short_gnd``, ``short_supply``, ``open`` (cuts the pad from
+  its net: the pad hears only its own pull, the net keeps what is
+  outside), ``contention`` (an outside driver fighting the level the net
+  has), ``analog_out_of_range`` with ``mv`` (a voltage beyond the
+  supply), ``none``. ACK.
+
+``CONTINUE``
+  Lockstep: ``ref`` is the ``seq`` of the last SYNC; the machine runs to
+  ``until`` (default: the last boundary plus the quantum) and stops.
+
+``PWM_CONFIG``
+  Known to the protocol and refused as ``unsupported``: no timer or PWM
+  output is modelled at the pins yet (FlexPWM, eTimer, eMIOS). A PWM
+  driven by the firmware on a GPIO shows as the OBSERVE edges of the pin.
+
+Messages of QEMU
+----------------
+
+``READY``
+  ``session``, ``soc``, ``board``, ``rev``, ``source`` (the schematic),
+  ``map_hash``, ``codec``, ``mode``, ``quantum_ns``, ``strict``,
+  ``timebase`` (``unit`` ns, ``clock`` virtual, ``icount``,
+  ``ns_per_insn``), ``io_mv``, ``max_line``, ``max_deferred``,
+  ``features``, ``unsupported`` (with the reason), ``conns`` (every
+  connector pin with its role and net), ``nets``, ``parts``.
+
+``RESET_DONE``
+  ``cause`` ``harness`` (``ref`` the RESET) or ``machine`` (a watchdog,
+  the firmware, QMP; ``ref`` null), and ``signals``: every net as it is
+  after the reset.
+
+``OBSERVE``
+  A net or an LED changed. ``id``, ``value``, ``uv`` (the node's voltage
+  in microvolts, null when it has none), ``conns``, ``net``, ``cause``
+  (``mcu``, ``harness``, ``part``, ``fault``, ``config``, ``reset``),
+  ``contention`` if any; for a net with a pad, ``pad``, ``function``
+  (what its MSCR[SSS] selects, as the pin table names it) and
+  ``direction`` (``out``, ``in``, ``periph`` for a module that owns the
+  pad, ``off``, ``null`` for a reserved SSS).
+
+``EDGE_BATCH``
+  In ``batch`` mode, the OBSERVEs of a quantum in ``edges``, sent before
+  its SYNC.
+
+``SYNC``
+  Lockstep: the machine is stopped at ``t``, boundary ``boundary``;
+  ``events`` counts the OBSERVEs since the last SYNC; ``stopped`` names
+  the run state if something else stopped the machine first.
+
+``SAMPLE_RESULT``
+  As an OBSERVE, plus ``led`` for an LED and ``adc``: for each converter
+  input on the node, ``input``, ``code``, ``bits`` and ``vref_uv`` (the
+  code the converter would give now), and ``undefined`` if the node has
+  no voltage.
+
+``DIAG``
+  ``code`` ``undefined_read``: the firmware read a pad whose level is
+  undefined (it read 0, which the hardware does not promise);
+  ``contention``: a timed DRIVE made drivers disagree.
+
+``ACK``, ``ERROR``
+  ERROR has ``code``, ``message`` and ``rejected``, the refusals so far.
+  A refused request has no effect. The codes: ``bad_json``,
+  ``line_too_long``, ``bad_request``, ``bad_seq``, ``version_mismatch``,
+  ``board_mismatch``, ``map_mismatch``, ``not_ready`` (before HELLO),
+  ``unknown_type``, ``unknown_signal``, ``not_drivable``, ``bad_value``,
+  ``out_of_range``, ``late``, ``queue_full`` (4096 requests wait for
+  their time already), ``busy``, ``wrong_mode``, ``bad_ref``,
+  ``unsupported``, ``timeout``.
+
+Lockstep
 --------
 
-``hello``
-  Starts the conversation and chooses the time mode with ``time_mode``,
-  ``"realtime"`` (the default) or ``"deterministic"``. The ``ack`` holds
-  the capabilities.
+After HELLO with ``mode`` ``lockstep`` the machine is stopped and QEMU
+sends SYNC at the time it stopped. At each SYNC the harness looks at what
+changed, sends its DRIVE, FAULT and SAMPLE requests (a ``t`` within the
+next quantum takes effect at exactly that time, during the run), and
+answers CONTINUE. QEMU applies what is due, runs to the next boundary,
+reports what changed, stops, and sends the next SYNC.
 
-``capabilities``
-  The ``ack`` holds:
+Disconnecting, reconnecting, backpressure
+-----------------------------------------
 
-  ``protocol``, ``machine``
-    ``"e200-sil"`` and the name of the machine.
+When the harness goes away, everything it put on the board is let go,
+the requests waiting for their time are dropped, and a machine in
+lockstep or strict mode stops. A harness that connects again starts a new
+session with HELLO; the machine stays stopped until its CONTINUE.
 
-  ``time_modes``, ``time_mode``, ``icount``
-    The time modes, the one in use, and whether QEMU runs with
-    ``-icount``.
+QEMU writes every message whole; a harness that reads slowly holds the
+machine up, and nothing is dropped or reordered.
 
-  ``ops``, ``events``
-    The requests and the events of this bridge.
+Resolution
+----------
 
-  ``unsupported``
-    Requests and events that belong to the protocol and that this bridge
-    does not do. At present: ``uart_rx``, ``uart_tx``, ``can_rx``,
-    ``can_tx``, ``pwm_edge``, ``interrupt`` and ``watchdog_reset``.
+The sources on a node, from the strongest: rails and faults that stick or
+short the net; a pad's push-pull or module driver, a pressed button, a
+transceiver or UART bridge receiver, the harness; a potentiometer wiper;
+pull resistors (the pad's internal pull, the board's). The strongest class
+present decides. Sources of that class that disagree make the node
+``conflict``; a disagreement among the two strongest classes is reported
+as ``contention``. Nothing on the node: ``float``. A pad hears ``low`` or
+``high``; anything else (``float``, ``conflict``, ``periph``,
+``between``) is undefined, and a firmware read of it is a DIAG.
 
-  ``pins``
-    The pins: ``name``, the ``net`` the board has on it if any, the
-    ``level`` now, and ``driven`` if the harness drives it.
+Fidelity limits
+---------------
 
-  ``analog``
-    The analog inputs: ``name``, ``net``, the ``bits`` of a result and the
-    reference ``vref_mv``.
+- Drivers are ideal within their class: no output impedance, no voltage
+  drop, no rise time; a level changes at the instant its cause does.
+- An analog voltage reads as 0 below 35 % and as 1 above 65 % of the I/O
+  supply (``between`` in the middle). The MPC57xx data sheet thresholds
+  are not among the reference documents.
+- An LED is a load that lights while its node is driven to its active
+  level, and adds no level of its own; the leakage of its series
+  resistor is not modelled.
+- Level translators conduct both ways with no delay; their output drive
+  and their 5 V option are not modelled.
+- A pad that a module owns (UART, CAN, ...) shows as ``periph``: the
+  modules send their data through their own host interfaces, not as edges
+  on the pins, and they do not look at the IMCRs.
+- An ADC input converts the node's voltage against its reference rail as
+  an ideal converter, ``uv * 2^bits / vref_uv``, rounded down; an
+  undefined node converts as 0.
+- Transceivers, the SBC and the OpenSDA bridge are only as much as their
+  routes, their supply and their idle receiver level: no bus timing, no
+  SBC watchdog or SPI registers.
 
-``read_gpio``
-  The ``ack`` holds what the capabilities say of ``pin``: ``name``,
-  ``net``, the ``level`` now, and ``driven`` if the harness drives it.
+UARTs and CAN
+-------------
 
-``drive_gpio``
-  Puts ``level``, 0 or 1, on ``pin``; ``null`` lets go of the pin. The pin
-  is named by its name or by its net. Takes ``time_ns``; the ``ack`` of a
-  request for later has ``scheduled``.
+The UARTs and CAN are not on the harness. They have host interfaces of
+their own: ``-serial`` for the LINFlexD the board wires to OpenSDA and to
+its LIN transceiver, and the ``canbusN`` machine properties for FlexCAN
+(:doc:`../devices/can`). The board connects them only where the netlist
+routes them to a powered transceiver.
 
-  A level is put on the pad from outside, as a button or another chip
-  would. If the firmware drives the pad, the pad keeps the firmware's
-  level: the request is accepted, the ``ack`` has ``contention``, and the
-  level of the harness shows once the firmware lets go. For a scheduled
-  request the bridge sends a ``contention`` event at that time instead.
+``scripts/e200_sil.py`` is a client for Python and a harness for the
+command line, with a stimulus runner and a machine-readable log::
 
-``drive_analog``
-  Puts ``millivolts`` on the analog input ``pin``. A conversion that ends
-  after that gives ``millivolts * 2^bits / vref_mv``, rounded down. Below
-  0 mV it gives 0 and above the reference full scale, and the ``ack`` has
-  ``clipped``. Takes ``time_ns``.
+  scripts/e200_sil.py --socket /tmp/sil.sock --nets \
+      plans/devkit-mpc5744p-nets.tsv info
+  scripts/e200_sil.py --socket /tmp/sil.sock sample J1-2
+  scripts/e200_sil.py --socket /tmp/sil.sock drive part:SW1 1
+  scripts/e200_sil.py --socket /tmp/sil.sock --nets \
+      plans/devkit-mpc5744p-nets.tsv run stimulus.json --log run.jsonl
 
-``advance_time``, ``run_until``
-  Deterministic mode only: lets the machine run for ``delta_ns``, or
-  until the virtual time ``until_ns``, and stops it again. The ``ack``
-  comes when it has stopped. One of them runs at a time.
+``tests/e200/sil_harness.py`` runs a firmware end to end in strict
+lockstep (``make -C tests/e200 check-sil``), twice, and compares the logs.
 
-``reset``
-  Resets the machine, as the reset button does. Takes ``time_ns``.
-
-Events
-------
-
-``ack``
-  The request ``reply_to`` was accepted.
-
-``error``
-  The request ``reply_to`` was refused and has had no effect. ``code`` is
-  one of the codes below, ``message`` says more for a person to read, and
-  ``rejected`` counts the refusals since QEMU started. ``reply_to`` is
-  ``null`` if the line had no usable ``seq``.
-
-  ============== ======================================================
-  bad_json       the line is not a JSON object
-  bad_request    a member is missing or has the wrong type or value
-  bad_version    ``v`` is not a version of this bridge
-  bad_seq        ``seq`` is not above the one before
-  bad_session    ``session`` is not this session
-  unknown_op     no such request
-  unsupported    the request is known and not done by this bridge
-  unknown_pin    no such pin or analog input
-  late           ``time_ns`` or ``until_ns`` is in the past
-  wrong_mode     time is stepped in deterministic mode only
-  busy           the machine is running for ``advance_time`` already
-  queue_full     too many requests wait for their time
-  line_too_long  the line is longer than 65536 bytes
-  ============== ======================================================
-
-``gpio_changed``
-  The ``level`` of ``pin`` (and ``net``) changed, whoever changed it: the
-  firmware, the harness, or a reset.
-
-``contention``
-  A scheduled ``drive_gpio`` found the pin driven to the other level.
-
-``stopped``
-  The machine stopped before the time of the ``advance_time`` or
-  ``run_until`` request ``reply_to``. ``runstate`` says why, for example
-  ``shutdown``.
-
-``reset``
-  The machine was reset, by the harness or by anything else, the
-  watchdog included.
-
-Time
-----
-
-In real-time mode the machine runs on its own and the harness follows.
-QEMU keeps virtual time close to the time of the host as well as it can;
-nothing is exact to the cycle. A harness that does not know the time
-leaves ``time_ns`` out of its requests.
-
-In deterministic mode the machine is stopped whenever the harness does
-not ask it to run, so the harness decides what happens at which time:
-it sends its requests for the times to come and then lets the machine
-run up to them. ``hello`` stops the machine if it runs.
-
-With ``-icount`` the machine stops at exactly the time asked for, and the
-same requests give the same events at the same times in every run.
-Without it the machine stops shortly after that time, and virtual time
-follows the host while the machine runs.
-
-Disconnecting and resets
-------------------------
-
-When the harness disconnects, the levels and voltages it set stay, and so
-do the requests that wait for their time. A machine that was running for
-``advance_time`` is stopped. The time mode stays as well, until the next
-``hello``.
-
-A reset does not change what the harness has put on the pins, nor
-virtual time.
-
-The DEVKIT-MPC5744P
--------------------
-
-The pins are the 155 pads, ``PA0`` to ``PJ10``. The board's parts are
-nets: ``led-red``, ``led-green`` and ``led-blue`` (PC11 to PC13, lit when
-low), ``sw1`` and ``sw2`` (PF12 and PF13, high when pressed). The ``sw1``
-and ``sw2`` machine properties and the bridge put their levels on the
-same pads, and the last one to do so wins. Letting go of a pad leaves it
-floating: on the LED pads that takes the level of the LED's supply away
-too.
-
-The analog inputs are the sixteen channels of ADC_1, ``ADC1_AN0`` to
-``ADC1_AN15``; ``potentiometer`` is the net of ``ADC1_AN6``. The
-reference is the ``adc-vref-mv`` machine property. Its default of 3300 is
-an assumption: the board can supply the converter from 3.3 V or 5 V.
-
-Images, and the two ways to run them
-------------------------------------
-
-An ELF file is loaded with ``-kernel``. A raw image of the flash, as
-``objcopy -O binary`` writes it, starts at its lowest address, which for
-the usual linker scripts is the boot header at 0x00FA0000::
-
-  -device loader,file=firmware.bin,addr=0xFA0000,force-raw=on
-
-Without ``-icount`` virtual time is the time of the host: the firmware
-runs at the speed of the board as far as timers can tell, and a harness
-in real-time mode sees a LED that blinks at 1 Hz change every 500 ms,
-give or take what the host's scheduler adds. ``-icount shift=4,align=on``
-does the same with a clock that counts instructions.
-
-With ``-icount shift=4,sleep=off -S`` and the deterministic time mode the
-harness steps the firmware, and every event has the same time in every
-run. Time jumps over the stretches in which the CPU waits for an
-interrupt, so a second of an idle RTOS takes much less than a second.
-
-``scripts/e200_sil.py`` is a harness for the command line, and its
-``Bridge`` class a client for Python::
-
-  scripts/e200_sil.py --socket /tmp/sil.sock read led-red
-  scripts/e200_sil.py --socket /tmp/sil.sock watch --seconds 5
-  scripts/e200_sil.py --socket /tmp/sil.sock step 250ms
-  scripts/e200_sil.py --socket /tmp/sil.sock drive sw1 1
-
-The UARTs and CAN are not on the bridge. They have host interfaces of
-their own: ``-serial`` for LINFlexD_1 and LINFlexD_0, and the
-``canbus0`` to ``canbus2`` machine properties for FlexCAN.
-
-The state of the bridge is not migrated, so a machine with a bridge
-cannot be saved or migrated.
+The state of the interface and of the board nets is not migrated, so a
+machine with them cannot be saved or migrated.

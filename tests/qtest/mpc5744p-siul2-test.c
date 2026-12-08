@@ -176,47 +176,48 @@ static void test_output(void)
 static void test_input(void)
 {
     QTestState *qts = qtest_init("-M devkit-mpc5744p");
-    int pd5 = PAD('D', 5);
+    /* PB4 is on no net of the board, so only the test puts levels on it */
+    int pb4 = PAD('B', 4);
 
     qtest_irq_intercept_out_named(qts, SIUL2_PATH, "pad-out");
 
-    qtest_writel(qts, MSCR(pd5), MSCR_IBE);
-    g_assert_cmphex(qtest_readb(qts, GPDI(pd5)), ==, 0);
-    pad_in(qts, pd5, 1);
-    g_assert_cmphex(qtest_readb(qts, GPDI(pd5)), ==, 1);
-    g_assert_cmphex(qtest_readw(qts, PGPDI(3)), ==, 0x0400);
-    g_assert_cmphex(qtest_readl(qts, GPDI(pd5 - 1)), ==, 0x00010000);
-    g_assert_true(qtest_get_irq(qts, pd5));
+    qtest_writel(qts, MSCR(pb4), MSCR_IBE);
+    g_assert_cmphex(qtest_readb(qts, GPDI(pb4)), ==, 0);
+    pad_in(qts, pb4, 1);
+    g_assert_cmphex(qtest_readb(qts, GPDI(pb4)), ==, 1);
+    g_assert_cmphex(qtest_readw(qts, PGPDI(1)), ==, 0x0800);
+    g_assert_cmphex(qtest_readl(qts, GPDI(pb4 - 1)), ==, 0x00010000);
+    g_assert_true(qtest_get_irq(qts, pb4));
     /* The data input registers are read-only */
-    qtest_writeb(qts, GPDI(pd5), 0);
-    g_assert_cmphex(qtest_readb(qts, GPDI(pd5)), ==, 1);
-    pad_in(qts, pd5, 0);
-    g_assert_cmphex(qtest_readb(qts, GPDI(pd5)), ==, 0);
+    qtest_writeb(qts, GPDI(pb4), 0);
+    g_assert_cmphex(qtest_readb(qts, GPDI(pb4)), ==, 1);
+    pad_in(qts, pb4, 0);
+    g_assert_cmphex(qtest_readb(qts, GPDI(pb4)), ==, 0);
 
     /* The board's level wins over the pull, a floating pad follows it */
-    qtest_writel(qts, MSCR(pd5), MSCR_IBE | MSCR_PUE | MSCR_PUS);
-    g_assert_cmphex(qtest_readb(qts, GPDI(pd5)), ==, 0);
-    pad_in(qts, pd5, -1);
-    g_assert_cmphex(qtest_readb(qts, GPDI(pd5)), ==, 1);
-    qtest_writel(qts, MSCR(pd5), MSCR_IBE | MSCR_PUE);
-    g_assert_cmphex(qtest_readb(qts, GPDI(pd5)), ==, 0);
+    qtest_writel(qts, MSCR(pb4), MSCR_IBE | MSCR_PUE | MSCR_PUS);
+    g_assert_cmphex(qtest_readb(qts, GPDI(pb4)), ==, 0);
+    pad_in(qts, pb4, -1);
+    g_assert_cmphex(qtest_readb(qts, GPDI(pb4)), ==, 1);
+    qtest_writel(qts, MSCR(pb4), MSCR_IBE | MSCR_PUE);
+    g_assert_cmphex(qtest_readb(qts, GPDI(pb4)), ==, 0);
 
     /* Open drain: a 1 releases the pad, a 0 drives it */
-    pad_in(qts, pd5, 1);
-    qtest_writel(qts, MSCR(pd5), MSCR_IBE | MSCR_OBE | MSCR_ODE);
-    g_assert_cmphex(qtest_readb(qts, GPDI(pd5)), ==, 0);
-    qtest_writeb(qts, GPDO(pd5), 1);
-    g_assert_cmphex(qtest_readb(qts, GPDI(pd5)), ==, 1);
-    pad_in(qts, pd5, 0);
-    g_assert_cmphex(qtest_readb(qts, GPDI(pd5)), ==, 0);
+    pad_in(qts, pb4, 1);
+    qtest_writel(qts, MSCR(pb4), MSCR_IBE | MSCR_OBE | MSCR_ODE);
+    g_assert_cmphex(qtest_readb(qts, GPDI(pb4)), ==, 0);
+    qtest_writeb(qts, GPDO(pb4), 1);
+    g_assert_cmphex(qtest_readb(qts, GPDI(pb4)), ==, 1);
+    pad_in(qts, pb4, 0);
+    g_assert_cmphex(qtest_readb(qts, GPDI(pb4)), ==, 0);
 
     /* What the board puts on a pad outlasts a reset of the chip */
-    pad_in(qts, pd5, 1);
+    pad_in(qts, pb4, 1);
     qtest_system_reset(qts);
-    g_assert_cmphex(qtest_readl(qts, MSCR(pd5)), ==, MSCR_RESET);
-    g_assert_cmphex(qtest_readb(qts, GPDI(pd5)), ==, 0);
-    qtest_writel(qts, MSCR(pd5), MSCR_IBE);
-    g_assert_cmphex(qtest_readb(qts, GPDI(pd5)), ==, 1);
+    g_assert_cmphex(qtest_readl(qts, MSCR(pb4)), ==, MSCR_RESET);
+    g_assert_cmphex(qtest_readb(qts, GPDI(pb4)), ==, 0);
+    qtest_writel(qts, MSCR(pb4), MSCR_IBE);
+    g_assert_cmphex(qtest_readb(qts, GPDI(pb4)), ==, 1);
     qtest_quit(qts);
 }
 
@@ -247,7 +248,7 @@ static void test_access_sizes(void)
 static void test_pin_table(void)
 {
     QTestState *qts = qtest_init("-M devkit-mpc5744p");
-    int pa0 = PAD('A', 0), pc2 = PAD('C', 2), pc4 = PAD('C', 4);
+    int pb5 = PAD('B', 5), pc2 = PAD('C', 2), pc4 = PAD('C', 4);
     int i;
 
     /* 4.3.5: the MSCR of a port without a pad is not there to write */
@@ -265,15 +266,15 @@ static void test_pin_table(void)
     g_assert_cmphex(qtest_readl(qts, MSCR(154)), ==, MSCR_RESET);
 
     /*
-     * Table 4-7, A[0]: SSS 0 is GPIO[0], 1 is ETC0, 2 is SCK and 3 to 15
+     * Table 4-7, B[5]: SSS 0 is GPIO[21], 1 is CS7 of DSPI0 and 2 to 15
      * are reserved. Footnote 1: a reserved function turns the input and
-     * the output buffer off.
+     * the output buffer off. PB5 is on no net of the board.
      */
-    pad_in(qts, pa0, 1);
+    pad_in(qts, pb5, 1);
     for (i = 0; i < 16; i++) {
-        qtest_writel(qts, MSCR(pa0), MSCR_IBE | i);
-        g_assert_cmphex(qtest_readl(qts, MSCR(pa0)), ==, MSCR_IBE | i);
-        g_assert_cmphex(qtest_readb(qts, GPDI(pa0)), ==, i < 3);
+        qtest_writel(qts, MSCR(pb5), MSCR_IBE | i);
+        g_assert_cmphex(qtest_readl(qts, MSCR(pb5)), ==, MSCR_IBE | i);
+        g_assert_cmphex(qtest_readb(qts, GPDI(pb5)), ==, i < 2);
     }
     qtest_quit(qts);
 }
@@ -304,7 +305,8 @@ static int pad_drive(QTestState *qts, int pad)
 static void test_pad_drive(void)
 {
     QTestState *qts = qtest_init("-M devkit-mpc5744p");
-    int pa3 = PAD('A', 3), pa0 = PAD('A', 0);
+    /* PB5 is on no net of the board: the level below is the test's */
+    int pa3 = PAD('A', 3), pb5 = PAD('B', 5);
 
     /* GPIO output, push-pull: the PDO bit drives the net */
     qtest_writel(qts, MSCR(pa3), MSCR_OBE | MSCR_IBE);
@@ -321,18 +323,18 @@ static void test_pad_drive(void)
     g_assert_cmpint(pad_drive(qts, pa3), ==,
                     DRIVE_PERIPH | DRIVE_PULL_DOWN);
     /* A reserved SSS is the null state, whatever else the MSCR says */
-    qtest_writel(qts, MSCR(pa0), MSCR_OBE | MSCR_IBE | 3);
-    g_assert_cmpint(pad_drive(qts, pa0), ==, DRIVE_NULL);
+    qtest_writel(qts, MSCR(pb5), MSCR_OBE | MSCR_IBE | 7);
+    g_assert_cmpint(pad_drive(qts, pb5), ==, DRIVE_NULL);
 
     /*
      * A net the board cannot resolve reads as 0, which is no level the
      * chip promises; the board is told about the read.
      */
-    qtest_writel(qts, MSCR(pa0), MSCR_IBE);
-    pad_in(qts, pa0, 1);
-    g_assert_cmphex(qtest_readb(qts, GPDI(pa0)), ==, 1);
-    pad_in(qts, pa0, LEVEL_UNDEFINED);
-    g_assert_cmphex(qtest_readb(qts, GPDI(pa0)), ==, 0);
+    qtest_writel(qts, MSCR(pb5), MSCR_IBE);
+    pad_in(qts, pb5, 1);
+    g_assert_cmphex(qtest_readb(qts, GPDI(pb5)), ==, 1);
+    pad_in(qts, pb5, LEVEL_UNDEFINED);
+    g_assert_cmphex(qtest_readb(qts, GPDI(pb5)), ==, 0);
     qtest_quit(qts);
 }
 

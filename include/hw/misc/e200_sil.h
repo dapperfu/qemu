@@ -1,5 +1,5 @@
 /*
- * e200 software-in-the-loop I/O bridge
+ * e200 software-in-the-loop harness interface
  *
  * e200 fork only (github.com/dapperfu/qemu, branch e200-vle-mpc5744p).
  * Written with AI assistance; under docs/devel/code-provenance.rst it must
@@ -15,89 +15,98 @@
 
 #include "chardev/char-fe.h"
 #include "hw/core/sysbus.h"
+#include "hw/misc/e200_board.h"
 #include "qemu/queue.h"
 #include "qemu/timer.h"
+#include "qobject/qdict.h"
 #include "qom/object.h"
 
 #define TYPE_E200_SIL "e200-sil-bridge"
 OBJECT_DECLARE_SIMPLE_TYPE(E200SILState, E200_SIL)
 
 /* The version of the protocol, the "v" of every message */
-#define E200_SIL_VERSION        1
+#define E200_SIL_VERSION        2
+/* The longest frame, its end of line included */
+#define E200_SIL_MAX_LINE       65536
+/* The most requests that can wait for their time */
+#define E200_SIL_MAX_DEFERRED   4096
 
 /*
- * GPIO lines, one for each pin in the order of e200_sil_add_pin():
- * "pin-in" takes the level of the pin from the pin controller, and the
- * unnamed output passes it on to whatever the board has on the pin.
+ * How messages are put into bytes and taken out of them. The protocol
+ * works on QDicts; a codec only frames and encodes them, so that another
+ * encoding can come without a change to what a message means.
  */
-#define E200_SIL_PIN_IN         "pin-in"
+typedef struct E200SILCodec {
+    const char *name;
+    /*
+     * Take received bytes. Calls @frame for each whole message, with the
+     * decoded QDict or NULL and the reason it is not one.
+     */
+    void (*receive)(E200SILState *s, const uint8_t *buf, int size,
+                    void (*frame)(E200SILState *s, QDict *msg,
+                                  const char *error));
+    void (*encode)(QDict *msg, GString *out);
+} E200SILCodec;
 
-typedef struct E200SILPin {
-    char *name;
-    char *net;
-    qemu_irq drive;
-    qemu_irq out;
-    bool level;
-    /* What the client asked for: 0, 1 or -1 while it leaves the pin alone */
-    int8_t driven;
-} E200SILPin;
-
-typedef struct E200SILAnalog {
-    char *name;
-    char *net;
-    Object *obj;
-    char *prop;
-    unsigned bits;
-    unsigned vref_mv;
-} E200SILAnalog;
+extern const E200SILCodec e200_sil_json_lines;
 
 typedef struct E200SILDeferred E200SILDeferred;
+
+typedef enum {
+    E200_SIL_FREE,          /* the machine runs on its own */
+    E200_SIL_LOCKSTEP,      /* the machine runs between sync boundaries */
+} E200SILMode;
 
 struct E200SILState {
     SysBusDevice parent_obj;
 
     CharFrontend chr;
+    E200BoardState *board;
+    char *soc;
     char *machine;
+    char *map_hash;
+    bool strict;
+    uint32_t sync_timeout_ms;
 
-    GArray *pins;
-    GArray *analogs;
-
-    bool connected;
-    char *session;
+    const E200SILCodec *codec;
     GString *line;
     bool overflow;
+
+    bool connected;
+    bool ready;
+    char *session;
     int64_t last_seq;
     uint64_t out_seq;
     uint32_t rejected;
 
-    /* Requests with a time_ns still to come, by time and then by seq */
+    E200SILMode mode;
+    bool batch;
+    int64_t quantum_ns;
+    GArray *batched;        /* QDict * of the edges since the last SYNC */
+    uint32_t events;        /* OBSERVE events since the last SYNC */
+
+    /* Requests with a time still to come, by time and then by seq */
     QTAILQ_HEAD(, E200SILDeferred) deferred;
+    unsigned num_deferred;
     QEMUTimer deferred_timer;
 
-    /* advance_time and run_until */
-    bool deterministic;
-    bool run_pending;
-    int64_t run_seq;
-    int64_t run_target;
+    /* Lockstep */
+    bool running;           /* between CONTINUE and the next boundary */
+    int64_t boundary;       /* the boundary the machine runs to or is at */
+    uint64_t boundary_count;
+    int64_t sync_seq;       /* seq of the last SYNC, which CONTINUE names */
     QEMUTimer run_timer;
+    QEMUTimer sync_timeout;
     VMChangeStateEntry *vmstate;
+
+    bool *leds;             /* by LED: lit, as last reported */
+    bool reset_pending;     /* a RESET of the harness is under way */
+    int64_t reset_seq;
 };
 
-/*
- * Both are called before the bridge is realized. @drive is the line that
- * puts a level on the pin (a negative level lets go of it) and @level is
- * the level the pin has now. @net names what the board has there, or is
- * NULL. The return value is the number of the pin's GPIO lines.
- */
-int e200_sil_add_pin(E200SILState *s, const char *name, const char *net,
-                     qemu_irq drive, bool level);
+typedef struct MPC57xxSIUL2State MPC57xxSIUL2State;
 
-/*
- * An analog input: the uint property @prop of @obj takes the conversion
- * result, @bits wide, that @vref_mv millivolts would give.
- */
-void e200_sil_add_analog(E200SILState *s, const char *name, const char *net,
-                         Object *obj, const char *prop, unsigned bits,
-                         unsigned vref_mv);
+/* Report the firmware's reads of pads with no defined level as DIAG */
+void e200_sil_attach_siul2(E200SILState *s, MPC57xxSIUL2State *siul2);
 
 #endif
