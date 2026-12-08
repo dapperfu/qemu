@@ -40,16 +40,27 @@ CC := $(LLVM_BIN)clang
 QEMU ?= $(SRC_DIR)../../build-e200/qemu-system-ppc
 TIMEOUT ?= 60
 
-# Book E (fixed-length) code; VLE images arrive with Q3
-BOOKE_CFLAGS := --target=powerpc-unknown-eabi -mcpu=e200z4
+# Book E (fixed-length). Exact -mcpu; suppress missing-multilib (family
+# multilibs are keyed as e200z4 while clang wants a concrete variant).
+BOOKE_CFLAGS := --target=powerpc-unknown-eabi -mcpu=e200z446n3 -mno-vle \
+                -Wno-missing-multilib
 CFLAGS := $(BOOKE_CFLAGS) -O2 -g -ffreestanding -fno-builtin \
           -fno-pic -Wall -Werror
 LDFLAGS := $(BOOKE_CFLAGS) -fuse-ld=lld -nostdlib -static \
            -T $(SRC_DIR)e200-test.ld
 
+# VLE-only images (Phase 1)
+VLE_CFLAGS := --target=powerpc-unknown-eabi -mcpu=e200z4251n3 -mvle \
+              -Wno-missing-multilib \
+              -O2 -g -ffreestanding -fno-builtin -fno-pic -Wall -Werror
+VLE_LDFLAGS := $(VLE_CFLAGS) -fuse-ld=lld -nostdlib -static \
+               -T $(SRC_DIR)e200-test.ld
+
 LIB_OBJS := $(BUILD)/crt0.o $(BUILD)/lib.o $(BUILD)/faults.o
-IMAGES := booke_q1
-BOOKE_CPUS := e200z446n3 e200z760n3
+IMAGES := booke_q1 spe_q1
+VLE_IMAGES := vle_q1
+BOOKE_CPUS := e200z446n3 e200z760n3 e200z4204n3
+VLE_CPUS := e200z4251n3 e200z210n3
 
 # devkit-mpc5744p images: own startup and linker script, no lib.o
 DEVKIT_LDFLAGS := $(BOOKE_CFLAGS) -fuse-ld=lld -nostdlib -static \
@@ -59,8 +70,8 @@ DEVKIT_IMAGES := devkit_boot
 SIL_IMAGES := devkit_sil
 DEVKIT_CPUS := e200z446n3 e200z760n3
 
-all: $(IMAGES:%=$(BUILD)/%.elf) $(DEVKIT_IMAGES:%=$(BUILD)/%.elf) \
-     $(SIL_IMAGES:%=$(BUILD)/%.elf)
+all: $(IMAGES:%=$(BUILD)/%.elf) $(VLE_IMAGES:%=$(BUILD)/%.elf) \
+     $(DEVKIT_IMAGES:%=$(BUILD)/%.elf) $(SIL_IMAGES:%=$(BUILD)/%.elf)
 
 $(BUILD):
 	mkdir -p $@
@@ -68,11 +79,19 @@ $(BUILD):
 $(BUILD)/%.o: $(SRC_DIR)%.S | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
+$(BUILD)/vle_%.o: $(SRC_DIR)vle_%.S | $(BUILD)
+	$(CC) $(VLE_CFLAGS) -c $< -o $@
+
 $(BUILD)/%.o: $(SRC_DIR)%.c $(SRC_DIR)lib.h | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/%.elf: $(BUILD)/%.o $(LIB_OBJS) $(SRC_DIR)e200-test.ld
+$(LIB_OBJS): | $(BUILD)
+
+$(BUILD)/%.elf: $(BUILD)/%.o $(LIB_OBJS) $(SRC_DIR)e200-test.ld | $(BUILD)
 	$(CC) $(LDFLAGS) $(LIB_OBJS) $< -o $@
+
+$(BUILD)/vle_%.elf: $(BUILD)/vle_%.o $(SRC_DIR)e200-test.ld | $(BUILD)
+	$(CC) $(VLE_LDFLAGS) $< -o $@
 
 $(BUILD)/devkit_%.elf: $(BUILD)/devkit_%.o $(BUILD)/devkit_crt0.o \
                        $(SRC_DIR)devkit.ld
@@ -82,6 +101,18 @@ check: all
 	@status=0; \
 	for img in $(IMAGES); do \
 	  for cpu in $(BOOKE_CPUS); do \
+	    log=$(BUILD)/$$img-$$cpu.log; \
+	    timeout $(TIMEOUT) $(QEMU) -M e200-test -cpu $$cpu \
+	      -display none -monitor none -serial file:$$log \
+	      -kernel $(BUILD)/$$img.elf; \
+	    rc=$$?; \
+	    if [ $$rc -eq 0 ]; then echo "PASS $$img on $$cpu"; \
+	    else echo "FAIL $$img on $$cpu (exit $$rc)"; \
+	         cat $$log; status=1; fi; \
+	  done; \
+	done; \
+	for img in $(VLE_IMAGES); do \
+	  for cpu in $(VLE_CPUS); do \
 	    log=$(BUILD)/$$img-$$cpu.log; \
 	    timeout $(TIMEOUT) $(QEMU) -M e200-test -cpu $$cpu \
 	      -display none -monitor none -serial file:$$log \

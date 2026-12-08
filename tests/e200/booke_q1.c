@@ -378,7 +378,8 @@ static void test_ids(void)
     uint32_t entries = pvr >> 16 == 0x8163 ? 64 : 16;
 
     test_begin("ids-and-config");
-    CHECK(pvr >> 16 == 0x8155 || pvr >> 16 == 0x8163);
+    /* 0x8155 z446n3, 0x8154 z4204n3 (placeholder), 0x8163 z760n3 */
+    CHECK(pvr >> 16 == 0x8155 || pvr >> 16 == 0x8154 || pvr >> 16 == 0x8163);
     /* MMUCFG: RASIZE 32, NPIDS 1, PIDSIZE 7, NTLBS 1 (e200z4RM 10.4.1) */
     CHECK_EQ(MFSPR(SPR_MMUCFG), 0x004009c4u);
     /* TLB1CFG: ASSOC, MINSIZE 0, MAXSIZE 0xB, IPROT AVAIL P2PSA, NENTRY */
