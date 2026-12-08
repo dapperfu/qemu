@@ -147,6 +147,18 @@ static void lin_echo(const char *args, bool echo)
     QTestState *qts = qtest_init(args);
     int i;
 
+    /*
+     * The pins the board uses: LIN0 TXD on PB2 (MSCR18 SSS 1), RXD from
+     * PB3 (IMCR165 SSS 1); LIN1 TXD on PD9 (MSCR57 SSS 2), RXD from PD12
+     * (IMCR166 SSS 2). MPC5744PRM Table 4-7.
+     */
+    qtest_writel(qts, MSCR(18), MSCR_OBE | 1);
+    qtest_writel(qts, MSCR(19), MSCR_IBE);
+    qtest_writel(qts, IMCR(165), 1);
+    qtest_writel(qts, MSCR(57), MSCR_OBE | 2);
+    qtest_writel(qts, MSCR(60), MSCR_IBE);
+    qtest_writel(qts, IMCR(166), 2);
+
     for (i = 0; i < ARRAY_SIZE(base); i++) {
         /* UART mode, 8 bits, transmitter and receiver on */
         qtest_writel(qts, base[i] + LINCR1, 0x81);

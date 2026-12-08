@@ -84,7 +84,6 @@ typedef struct {
  */
 static const MPC5744PSlot mpc5744p_unimplemented[] = {
     { "pbridge_1",  0xF8000000, 16 * KiB },
-    { "flexpwm_0",  0xFBC00000, 16 * KiB },
     { "ctu_0",      0xFBC10000, 16 * KiB },
     { "etimer_0",   0xFBC20000, 16 * KiB },
     { "etimer_2",   0xFBC28000, 16 * KiB },
@@ -110,7 +109,6 @@ static const MPC5744PSlot mpc5744p_unimplemented[] = {
     { "dma_0",      0xFC0A0000, 16 * KiB },
     { "enet_0",     0xFC0B0000, 16 * KiB },
     { "dcl_ips0",   0xFFC00104, 4 },
-    { "flexpwm_1",  0xFFC04000, 16 * KiB },
     { "gcr",        0xFFC0C000, 8 },            /* GCR, RCCU_STAT */
     { "ctu_1",      0xFFC14000, 16 * KiB },
     { "etimer_1",   0xFFC24000, 16 * KiB },
@@ -126,7 +124,8 @@ static const MPC5744PSlot mpc5744p_unimplemented[] = {
     { "wkpu",       0xFFF98000, 16 * KiB },
     { "mc_pcu",     0xFFFA0000, 16 * KiB },     /* with PMC at +0x400 */
     { "mc_rgm",     0xFFFA8000, 16 * KiB },
-    { "mc_cgm",     0xFFFB0000, 16 * KiB },     /* with IRCOSC, XOSC, PLLDIG */
+    /* With IRCOSC, XOSC, PLLDIG; the MC_CGM registers are modelled */
+    { "mc_cgm",     0xFFFB0000, 16 * KiB },
     { "mc_me",      0xFFFB8000, 16 * KiB },
     { "sipi_0",     0xFFFD0000, 16 * KiB },
     { "lfast_0",    0xFFFD8000, 16 * KiB },
@@ -291,7 +290,120 @@ static void mpc5744p_soc_init(Object *obj)
                                 TYPE_MPC5744P_FLEXCAN);
     }
     object_initialize_child(obj, "adc_1", &s->adc1, TYPE_MPC5744P_ADC);
+    for (i = 0; i < MPC5744P_NUM_FLEXPWM; i++) {
+        g_autofree char *name = g_strdup_printf("flexpwm_%d", i);
+
+        object_initialize_child(obj, name, &s->flexpwm[i],
+                                TYPE_MPC5744P_FLEXPWM);
+    }
+    object_initialize_child(obj, "mc_cgm", &s->cgm, TYPE_MPC5744P_CGM);
     object_initialize_child(obj, "siul2", &s->siul2, TYPE_MPC5744P_SIUL2);
+}
+
+/*
+ * Connect the output @line[@n] of @dev to the SIUL2 port of @signal of
+ * @module, and the "routed" answer to @routed when the device takes it
+ */
+static void mpc5744p_pad_out(MPC5744PSoCState *s, DeviceState *dev,
+                             const char *line, int n, const char *routed,
+                             const char *module, const char *signal)
+{
+    DeviceState *siul2 = DEVICE(&s->siul2);
+    int k = mpc57xx_siul2_module_out(&s->siul2, module, signal);
+
+    if (k < 0) {
+        return;     /* no pad of this package carries it */
+    }
+    qdev_connect_gpio_out_named(dev, line, n,
+        qdev_get_gpio_in_named(siul2, MPC57XX_SIUL2_MODULE_OUT, k));
+    if (routed) {
+        qdev_connect_gpio_out_named(siul2, MPC57XX_SIUL2_MODULE_OUT_ROUTED, k,
+                                    qdev_get_gpio_in_named(dev, routed, 0));
+    }
+}
+
+/* The same for the module input @signal, through its IMCR */
+static void mpc5744p_pad_in(MPC5744PSoCState *s, DeviceState *dev,
+                            const char *line, int n, const char *routed,
+                            const char *module, const char *signal)
+{
+    DeviceState *siul2 = DEVICE(&s->siul2);
+    int k = mpc57xx_siul2_module_in(&s->siul2, module, signal);
+
+    if (k < 0) {
+        return;
+    }
+    if (line) {
+        qdev_connect_gpio_out_named(siul2, MPC57XX_SIUL2_MODULE_IN, k,
+                                    qdev_get_gpio_in_named(dev, line, n));
+    }
+    if (routed) {
+        qdev_connect_gpio_out_named(siul2, MPC57XX_SIUL2_MODULE_IN_ROUTED, k,
+                                    qdev_get_gpio_in_named(dev, routed, 0));
+    }
+}
+
+/*
+ * Reference: reference/MPC5744PRM.pdf
+ * Revision: Rev. 6, 06/2016
+ * Section: 16.2.11 MSCR, 16.2.12 IMCR, 4.3.6
+ * Table: 4-7 (pin muxing), 4-9 (peripheral muxing)
+ * Implementation notes: the modelled modules reach the pins only through
+ * the SIUL2. The pin table names the signals: TXD/RXD of LIN0-1 and
+ * CAN0-2, A0-3, B0-3, X0-3, FAULT0-3 and EXT_SYNC of FlexPWM_0-1.
+ */
+static void mpc5744p_soc_wire_pads(MPC5744PSoCState *s)
+{
+    int i, n;
+
+    for (i = 0; i < MPC5744P_NUM_LINFLEXD; i++) {
+        DeviceState *dev = DEVICE(&s->linflexd[i]);
+        g_autofree char *module = g_strdup_printf("LIN%d", i);
+
+        mpc5744p_pad_out(s, dev, MPC5744P_LINFLEXD_TXD, 0,
+                         MPC5744P_LINFLEXD_TXD_ROUTED, module, "TXD");
+        mpc5744p_pad_in(s, dev, NULL, 0, MPC5744P_LINFLEXD_RXD_ROUTED,
+                        module, "RXD");
+    }
+    for (i = 0; i < MPC5744P_NUM_FLEXCAN; i++) {
+        DeviceState *dev = DEVICE(&s->flexcan[i]);
+        g_autofree char *module = g_strdup_printf("CAN%d", i);
+
+        mpc5744p_pad_out(s, dev, MPC5744P_FLEXCAN_TX, 0,
+                         MPC5744P_FLEXCAN_TX_ROUTED, module, "TXD");
+        mpc5744p_pad_in(s, dev, NULL, 0, MPC5744P_FLEXCAN_RX_ROUTED,
+                        module, "RXD");
+    }
+    for (i = 0; i < MPC5744P_NUM_FLEXPWM; i++) {
+        DeviceState *dev = DEVICE(&s->flexpwm[i]);
+        g_autofree char *module = g_strdup_printf("FlexPWM_%d", i);
+        static const char *const line[MPC5744P_FLEXPWM_NUM_OUTS] = {
+            MPC5744P_FLEXPWM_PWMA, MPC5744P_FLEXPWM_PWMB,
+            MPC5744P_FLEXPWM_PWMX,
+        };
+
+        for (n = 0; n < MPC5744P_FLEXPWM_NUM_SUB; n++) {
+            g_autofree char *x = g_strdup_printf("X%d", n);
+            int o;
+
+            for (o = 0; o < MPC5744P_FLEXPWM_NUM_OUTS; o++) {
+                g_autofree char *signal = g_strdup_printf("%c%d", "ABX"[o], n);
+
+                mpc5744p_pad_out(s, dev, line[o], n, NULL, module, signal);
+            }
+            /* PWMX is an input as well, read in OCTRL[PWMX_IN] */
+            mpc5744p_pad_in(s, dev, MPC5744P_FLEXPWM_PWMX_IN, n, NULL,
+                            module, x);
+        }
+        for (n = 0; n < MPC5744P_FLEXPWM_NUM_FAULTS; n++) {
+            g_autofree char *signal = g_strdup_printf("FAULT%d", n);
+
+            mpc5744p_pad_in(s, dev, MPC5744P_FLEXPWM_FAULT, n, NULL,
+                            module, signal);
+        }
+    }
+    mpc5744p_pad_in(s, DEVICE(&s->flexpwm[0]), MPC5744P_FLEXPWM_EXT_SYNC, 0,
+                    NULL, "FlexPWM_0", "EXT_SYNC");
 }
 
 static bool mpc5744p_soc_init_rom(MPC5744PSoCState *s, MemoryRegion *mr,
@@ -364,8 +476,17 @@ static void mpc5744p_soc_realize(DeviceState *dev, Error **errp)
     }
     memory_region_add_subregion(sysmem, MPC5744P_DMEM_BASE, &s->dmem);
 
-    /* Clocks: IRCOSC is fixed; MC_CGM and PLLDIG come in plan Q6 */
+    /*
+     * Clocks: IRCOSC is fixed. MC_CGM gives the auxiliary clock 0 outputs
+     * (MOTC_CLK for FlexPWM); XOSC and PLLDIG are not modelled yet.
+     */
     clock_set_hz(s->ircosc, MPC5744P_IRCOSC_HZ);
+    qdev_connect_clock_in(DEVICE(&s->cgm), "ircosc", s->ircosc);
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->cgm), errp)) {
+        return;
+    }
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->cgm), 0,
+                    MPC5744P_CGM_BASE + MPC5744P_CGM_OFFSET);
 
     /* Peripherals */
     for (i = 0; i < MPC5744P_NUM_LINFLEXD; i++) {
@@ -438,6 +559,34 @@ static void mpc5744p_soc_realize(DeviceState *dev, Error **errp)
     sysbus_connect_irq(SYS_BUS_DEVICE(&s->adc1), 0,
                        mpc5744p_intc_in(s, MPC5744P_IRQ_ADC1_EOC));
 
+    /* FlexPWM: RF, COF and CAF of each submodule, FFLAG, REF (Table 7-16) */
+    for (i = 0; i < MPC5744P_NUM_FLEXPWM; i++) {
+        static const hwaddr base[MPC5744P_NUM_FLEXPWM] = {
+            MPC5744P_FLEXPWM0_BASE, MPC5744P_FLEXPWM1_BASE,
+        };
+        static const int vector[MPC5744P_NUM_FLEXPWM] = {
+            MPC5744P_IRQ_FLEXPWM0, MPC5744P_IRQ_FLEXPWM1,
+        };
+        SysBusDevice *pwm = SYS_BUS_DEVICE(&s->flexpwm[i]);
+        int j;
+
+        qdev_connect_clock_in(DEVICE(pwm), "clk",
+                              qdev_get_clock_out(DEVICE(&s->cgm),
+                                                 "motc-clk"));
+        if (!sysbus_realize(pwm, errp)) {
+            return;
+        }
+        sysbus_mmio_map(pwm, 0, base[i]);
+        for (j = 0; j < MPC5744P_FLEXPWM_NUM_IRQS; j++) {
+            sysbus_connect_irq(pwm, j, mpc5744p_intc_in(s, vector[i] + j));
+        }
+    }
+    /* FlexPWM_0 master reload is the EXT_SYNC of FlexPWM_1 (Table 7-25) */
+    qdev_connect_gpio_out_named(DEVICE(&s->flexpwm[0]),
+        MPC5744P_FLEXPWM_MASTER_RELOAD, 0,
+        qdev_get_gpio_in_named(DEVICE(&s->flexpwm[1]),
+                               MPC5744P_FLEXPWM_EXT_SYNC, 0));
+
     /* SIUL2: one INTC vector for each eight REQ pins (Table 7-16) */
     if (!sysbus_realize(SYS_BUS_DEVICE(&s->siul2), errp)) {
         return;
@@ -447,6 +596,8 @@ static void mpc5744p_soc_realize(DeviceState *dev, Error **errp)
         sysbus_connect_irq(SYS_BUS_DEVICE(&s->siul2), i,
                            mpc5744p_intc_in(s, MPC5744P_IRQ_SIUL2_EIRQ0 + i));
     }
+
+    mpc5744p_soc_wire_pads(s);
 
     if (s->test_device) {
         /* Created here: an unrealized child would fail qdev's checks */

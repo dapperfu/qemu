@@ -18,6 +18,7 @@
 
 #include "qemu/osdep.h"
 #include "libqtest.h"
+#include "qobject/qdict.h"
 
 #define CAN0        0xFFEC0000
 #define CAN1        0xFFEC4000
@@ -57,16 +58,70 @@
 #define TX_DATA     0xc
 #define STD(id)     ((uint32_t)(id) << 18)
 
+/*
+ * The pins of CAN_0 and CAN_1 (MPC5744PRM Table 4-7): CAN0 TXD on PB0
+ * (MSCR16 SSS 1), RXD from PB1 (IMCR32 SSS 2); CAN1 TXD on PA14 (MSCR14
+ * SSS 1), RXD from PA15 (IMCR33 SSS 1)
+ */
+#define SIUL2_PATH  "/machine/soc/siul2"
+#define SIUL2       0xFFFC0000
+#define MSCR(n)     (SIUL2 + 0x240 + 4 * (n))
+#define IMCR(n)     (SIUL2 + 0xA40 + 4 * (n))
+#define MSCR_OBE    0x02000000
+#define MSCR_IBE    0x00080000
+#define CAN0_TXD    16
+#define CAN0_RXD    17
+#define CAN1_TXD    14
+#define CAN1_RXD    15
+/* pad-drive (hw/gpio/mpc57xx_siul2.h): a module drives the pad high */
+#define DRIVE_HIGH      0x02
+#define DRIVE_MODULE    0x80
+
 /* Interrupt output of the buffers 4-7 (after error, bus off, 0-3) */
 #define IRQ_MB4_7   3
 
-static QTestState *can_start(void)
+static void mux_can0(QTestState *qts, bool tx, bool rx)
+{
+    qtest_writel(qts, MSCR(CAN0_TXD), tx ? MSCR_OBE | 1 : 0);
+    qtest_writel(qts, MSCR(CAN0_RXD), MSCR_IBE);
+    qtest_writel(qts, IMCR(32), rx ? 2 : 0);
+}
+
+static void mux_can1(QTestState *qts, bool tx, bool rx)
+{
+    qtest_writel(qts, MSCR(CAN1_TXD), tx ? MSCR_OBE | 1 : 0);
+    qtest_writel(qts, MSCR(CAN1_RXD), MSCR_IBE);
+    qtest_writel(qts, IMCR(33), rx ? 1 : 0);
+}
+
+static QTestState *can_start_unrouted(void)
 {
     QTestState *qts = qtest_init("-object can-bus,id=bus "
                                  "-M devkit-mpc5744p,canbus0=bus,canbus1=bus");
 
     qtest_irq_intercept_out_named(qts, "/machine/soc/can_1", "sysbus-irq");
     return qts;
+}
+
+static QTestState *can_start(void)
+{
+    QTestState *qts = can_start_unrouted();
+
+    mux_can0(qts, true, true);
+    mux_can1(qts, true, true);
+    return qts;
+}
+
+static int pad_drive(QTestState *qts, int pad)
+{
+    g_autofree char *prop = g_strdup_printf("drive[%d]", pad);
+    QDict *rsp = qtest_qmp(qts, "{ 'execute': 'qom-get', 'arguments': "
+                           "{ 'path': %s, 'property': %s } }",
+                           SIUL2_PATH, prop);
+    int val = qdict_get_int(rsp, "return");
+
+    qobject_unref(rsp);
+    return val;
 }
 
 static uint32_t rd(QTestState *qts, uint32_t can, uint32_t reg)
@@ -400,6 +455,7 @@ static void test_candump_log(void)
     g_unlink(path_a);
     g_unlink(path_b);
     qts = qtest_init(args);
+    mux_can0(qts, true, true);
     wr(qts, CAN0, MCR, MCR_RUN);
     can_send(qts, CAN0, 0, 0, STD(0x000), 0, 0, 0);
     can_send(qts, CAN0, 0, 0, STD(0x005), 2, 0xABCD0000, 0);
@@ -413,6 +469,45 @@ static void test_candump_log(void)
     assert_candump_file(path_b, "vcan0", frames, G_N_ELEMENTS(frames));
     g_unlink(path_a);
     g_unlink(path_b);
+}
+
+/*
+ * A FlexCAN reaches the bus only through its pads (MPC5744PRM 16.2.11,
+ * 16.2.12, Table 4-9). Without CAN Rx the controller cannot see its own
+ * frame or the acknowledge, so a frame stays pending (45.3.9 ESR1 BIT0ERR,
+ * ACKERR) until both pins are set up; a receiver without CAN Rx hears
+ * nothing.
+ */
+static void test_pins(void)
+{
+    QTestState *qts = can_start_unrouted();
+
+    wr(qts, CAN1, MB_ID(4), STD(0x123));
+    wr(qts, CAN1, MB_CS(4), CS(RX_EMPTY, 0));
+    wr(qts, CAN1, MCR, MCR_RUN);
+    wr(qts, CAN0, MCR, MCR_RUN);
+
+    g_assert_cmpint(pad_drive(qts, CAN0_TXD) & DRIVE_MODULE, ==, 0);
+    can_send(qts, CAN0, 0, 0, STD(0x123), 1, 0x5A000000, 0);
+    g_assert_cmphex(CODE(rd(qts, CAN0, MB_CS(0))), ==, TX_DATA);
+    g_assert_cmphex(rd(qts, CAN0, IFLAG1), ==, 0);
+
+    /* CAN Tx alone: the recessive level is on PB0, the frame still waits */
+    mux_can0(qts, true, false);
+    g_assert_cmphex(pad_drive(qts, CAN0_TXD), ==, DRIVE_MODULE | DRIVE_HIGH);
+    g_assert_cmphex(CODE(rd(qts, CAN0, MB_CS(0))), ==, TX_DATA);
+
+    /* Both pins: the frame goes, but CAN_1 has no CAN Rx */
+    mux_can0(qts, true, true);
+    g_assert_cmphex(CODE(rd(qts, CAN0, MB_CS(0))), ==, TX_INACTIVE);
+    g_assert_cmphex(rd(qts, CAN0, IFLAG1), ==, 1 << 0);
+    g_assert_cmphex(CODE(rd(qts, CAN1, MB_CS(4))), ==, RX_EMPTY);
+
+    mux_can1(qts, false, true);
+    can_send(qts, CAN0, 0, 0, STD(0x123), 1, 0xA5000000, 0);
+    g_assert_cmphex(CODE(rd(qts, CAN1, MB_CS(4))), ==, RX_FULL);
+    g_assert_cmphex(rd(qts, CAN1, MB_D0(4)), ==, 0xA5000000);
+    qtest_quit(qts);
 }
 
 /* Firmware fills the data field byte by byte */
@@ -449,6 +544,7 @@ int main(int argc, char **argv)
                    test_send_after_freeze);
     qtest_add_func("/mpc5744p-flexcan/self-reception", test_self_reception);
     qtest_add_func("/mpc5744p-flexcan/byte-writes", test_byte_writes);
+    qtest_add_func("/mpc5744p-flexcan/pins", test_pins);
     qtest_add_func("/mpc5744p-flexcan/candump-log", test_candump_log);
     return g_test_run();
 }
