@@ -1,10 +1,10 @@
 /*
  * e200-test: a minimal machine for running bare-metal test programs on the
- * e200 cores (e200z446n3, e200z760n3; e200z4251n3 once VLE exists).
+ * e200 cores (e200z446n3, e200z760n3, e200z4251n3, e200z4204n3, e200z210n3).
  *
  * e200 fork only (github.com/dapperfu/qemu, branch e200-vle-mpc5744p).
  * Written with AI assistance; under docs/devel/code-provenance.rst it must
- * never be submitted to upstream QEMU. Plan: plans/qemu-mpc5744p.md, Q1.
+ * never be submitted to upstream QEMU. Plan: plans/qemu-mpc5xxx-spc5.md.
  *
  * Memory map:
  *   0x00000000  RAM (-m, default 64 MiB)
@@ -55,6 +55,8 @@ typedef struct E200TestMachineState {
     PowerPCCPU *cpu;
     E200TestDevState testdev;
     uint64_t entry;
+    /* e200 fork: OR MAS2[VLE] into the RAM TLB1 entry (MMU cores) */
+    bool force_vle;
 } E200TestMachineState;
 
 DECLARE_INSTANCE_CHECKER(E200TestMachineState, E200_TEST_MACHINE,
@@ -86,7 +88,9 @@ static void e200_test_reset(void *opaque)
     env->nip = ems->entry;
 
     if (env->mmu_model == POWERPC_MMU_BOOKE206) {
-        e200_test_set_tlb1(env, 0, 0, pow2ceil(ms->ram_size), 0,
+        uint32_t ram_mas2 = ems->force_vle ? MAS2_VLE : 0;
+
+        e200_test_set_tlb1(env, 0, 0, pow2ceil(ms->ram_size), ram_mas2,
                            MAS3_SR | MAS3_SW | MAS3_SX |
                            MAS3_UR | MAS3_UW | MAS3_UX);
         e200_test_set_tlb1(env, 1, E200_TEST_IO_BASE, E200_TEST_IO_SIZE,
@@ -116,16 +120,11 @@ static void e200_test_init(MachineState *machine)
     env = &cpu->env;
     ems->cpu = cpu;
 
-    if (env->mmu_model != POWERPC_MMU_BOOKE206) {
-        /* plans/qemu-mpc5744p.md Q3 lifts this */
-        error_report("e200-test: CPU %s executes VLE code only, and VLE "
-                     "decoding is not implemented yet",
-                     machine->cpu_type);
-        exit(EXIT_FAILURE);
+    /* Book E time base on MMU cores (e200z4RM 2.4.8); VLE-only / MPU cores
+     * have no DEC/TCR (MPC5744PRM Table 7-2). */
+    if (env->mmu_model == POWERPC_MMU_BOOKE206) {
+        ppc_booke_timers_init(cpu, E200_TEST_TB_FREQ, PPC_TIMER_E500);
     }
-
-    /* Book E time base, decrementer, FIT and watchdog (e200z4RM 2.4.8) */
-    ppc_booke_timers_init(cpu, E200_TEST_TB_FREQ, PPC_TIMER_E500);
 
     memory_region_add_subregion(sysmem, 0, machine->ram);
 
@@ -155,6 +154,16 @@ static void e200_test_init(MachineState *machine)
     qemu_register_reset(e200_test_reset, ems);
 }
 
+static bool e200_test_get_force_vle(Object *obj, Error **errp)
+{
+    return E200_TEST_MACHINE(obj)->force_vle;
+}
+
+static void e200_test_set_force_vle(Object *obj, bool value, Error **errp)
+{
+    E200_TEST_MACHINE(obj)->force_vle = value;
+}
+
 static void e200_test_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -162,6 +171,8 @@ static void e200_test_class_init(ObjectClass *oc, const void *data)
         POWERPC_CPU_TYPE_NAME("e200z446n3"),
         POWERPC_CPU_TYPE_NAME("e200z760n3"),
         POWERPC_CPU_TYPE_NAME("e200z4251n3"),
+        POWERPC_CPU_TYPE_NAME("e200z4204n3"),
+        POWERPC_CPU_TYPE_NAME("e200z210n3"),
         NULL,
     };
 
@@ -172,6 +183,12 @@ static void e200_test_class_init(ObjectClass *oc, const void *data)
     mc->default_ram_id = "e200-test.ram";
     mc->default_ram_size = 64 * MiB;
     mc->max_cpus = 1;
+
+    object_class_property_add_bool(oc, "force-vle",
+                                   e200_test_get_force_vle,
+                                   e200_test_set_force_vle);
+    object_class_property_set_description(oc, "force-vle",
+        "Set MAS2[VLE] on the identity RAM TLB1 entry (MMU e200 cores)");
 }
 
 static const TypeInfo e200_test_machine_info = {
