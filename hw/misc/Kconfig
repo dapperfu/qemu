@@ -315,3 +315,6 @@ config E200_SIL
 
 config E200_BOARD
     bool
+
+config MPC5748G_MC_ME
+    bool
