@@ -31,12 +31,24 @@ enum {
 
 #define MPC5744P_LINFLEXD_NUM_FILTERS 16
 
+/*
+ * Pin lines, for the SIUL2 (see mpc57xx_siul2.h): "txd" gives the level
+ * of TXD; "txd-routed" and "rxd-routed" say whether TXD reaches a pad and
+ * RXD comes from one. Unconnected, both count as routed.
+ */
+#define MPC5744P_LINFLEXD_TXD           "txd"
+#define MPC5744P_LINFLEXD_TXD_ROUTED    "txd-routed"
+#define MPC5744P_LINFLEXD_RXD_ROUTED    "rxd-routed"
+
 struct MPC5744PLinFlexDState {
     SysBusDevice parent_obj;
 
     MemoryRegion mmio;
     CharFrontend chr;
     qemu_irq irq[MPC5744P_LINFLEXD_NUM_IRQS];
+    qemu_irq txd;
+    bool tx_routed;
+    bool rx_routed;
     const char *name;   /* QOM child name, for traces and logs */
     QEMUTimer *rx_timer;        /* paces LIN reception */
     QEMUTimer *tx_timer;        /* the end of a LIN transmission */
