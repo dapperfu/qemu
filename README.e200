@@ -1,38 +1,93 @@
-e200 / VLE fork of QEMU for automotive controller testing
-=========================================================
+e200 / VLE fork of QEMU
+=======================
+
+A free simulator for an embedded processor, not another general-purpose
+virtual machine.
 
 This branch (e200-vle-mpc5744p) of github.com/dapperfu/qemu is a fork of
-QEMU for the NXP e200 cores: the 32-bit PowerPC Book E embedded
-processors of microcontrollers such as the MPC5744P, which automotive
-controllers (ECUs) are built on. It adds the e200z4 CPU models, the
-PowerPC VLE instruction set, SPE, SPE2 and EFPU2, and a devkit-mpc5744p
-machine for the NXP DEVKIT-MPC5744P board with its peripherals (INTC,
-PIT, LINFlexD, FlexCAN, ADC).
+upstream QEMU (https://www.qemu.org/, source at
+https://gitlab.com/qemu-project/qemu). Upstream QEMU is the generic
+machine emulator and virtualizer: servers, desktops, phones, and the
+boards that sit in those worlds. This fork keeps that codebase current,
+then takes it somewhere upstream does not go.
 
-Everything the fork adds to QEMU is written by an AI agent (Claude) under
-the direction of a person. See "AI-only fork, never upstream" below.
+It is engineered for one kind of work: software that runs on a
+safety-related microcontroller, tested the way industry tests it. The
+target today is the NXP MPC5744P and the DEVKIT-MPC5744P board. The
+emulator adds the e200z4 CPU models, the PowerPC VLE instruction set,
+SPE, SPE2 and EFPU2, and a devkit-mpc5744p machine with the board's
+peripherals (INTC, PIT, LINFlexD, FlexCAN, ADC, SIUL2 and the pin
+harness). Firmware is built with the matching e200 / VLE fork of LLVM
+(https://github.com/dapperfu/llvm-project).
+
+Where upstream QEMU stops at hobby chips and popular Arm and RISC-V
+boards, this branch models a PowerPC e200 core that runs a great deal of
+automotive controller software, and then puts a software-in-the-loop
+harness on the pins so the same tests can run against the model and
+against silicon that costs about $100.
+
+Way out there, on purpose
+-------------------------
+
+This is not a thin board port. The fork is built so that an unmodified
+controller image, the same ELF that would be flashed to the part, can
+be exercised on a desktop and then again on the board, with the host
+unable to tell which of the two it is driving.
+
+That means more than "boot an RTOS and print on a UART":
+
+- The guest sees the real memory map, interrupt controller, timers and
+  serial/CAN blocks of the MPC5744P.
+- Pads, connector pins and board nets are first-class. A harness can
+  drive a button, watch an LED, inject a fault or set an ADC voltage in
+  virtual time, including lockstep and faster-than-real-time runs.
+- Where the board and a manual disagree, the emulator follows the board.
+  A test that passes in one and fails in the other has found a real
+  difference between the model and the silicon.
+
+The point of that depth is access. Simulators for automotive
+microcontrollers are sold by the seat. Hardware-in-the-loop benches live
+in company labs. Open tools mostly stop at chips that hobbyists already
+own. This fork exists so that someone with a laptop, and later a
+development board, can learn the SIL and HIL process that job postings
+ask for, without waiting to be hired first.
+
+The pieces around it
+--------------------
+
+The emulator is one side of a stack. Two others matter for day-to-day
+work.
+
+The MPC5744P HAL (mpc5744p-hal in
+https://github.com/dapperfu/DEVKIT-MPC5744P-Examples) is the Rust
+hardware abstraction layer for the chip. It sits on a PAC generated
+from the SVD and offers drivers for the peripherals the examples use
+(GPIO and pads, clocks and mode entry, INTC, PIT, UART, flash, ADC,
+eDMA, DSPI, eTimer, FlexCAN, and more), with embedded-hal traits where
+they fit. Firmware written against it is what the emulator and the board
+both run.
+
+The Rust SIL tool (tools/qemu-sil in this tree) is the host-side
+laboratory client for the SIL bridge. It speaks the JSON Lines protocol
+on the chardev named by -M devkit-mpc5744p,sil=..., discovers pins and
+nets from QEMU's inventory, then drives, samples, watches and captures
+them. The same client is how you record VCD/CSV traces, apply analog
+levels and faults, and run scenario checks in lockstep. The small Python
+reference client in scripts/e200_sil.py stays; the Rust tool is the one
+meant for real harness work. Build it with "make qemu-sil" (Meson does
+not build it, so a plain QEMU build does not need Rust).
 
 Purpose: SIL and HIL testing
 ----------------------------
 
-The fork exists to test automotive controller software without a bench
-full of hardware, and to keep that testing comparable with the hardware.
-
-- Software in the loop (SIL): the unmodified controller image, the same
-  ELF that would be flashed to the microcontroller, runs in QEMU on a
-  workstation or a CI machine. The test harness talks to it over the
-  emulated serial and CAN interfaces.
+- Software in the loop (SIL): the unmodified controller image runs in
+  QEMU on a workstation or a CI machine. The harness talks to it over
+  the emulated pins, serial and CAN.
 - Hardware in the loop (HIL): the same harness and the same tests run
-  against the real DEVKIT-MPC5744P board. QEMU exposes the board's serial
-  bus as a virtual serial port, so a host-side test cannot tell which of
-  the two it is driving.
+  against the real DEVKIT-MPC5744P.
 
-A test that passes in one and fails in the other points at a difference
-between the model and the silicon. The board is the reference: where it
-and a manual disagree, the emulator models the board.
-
-The images under test are built with the e200/VLE fork of LLVM, which is
-packaged alongside this one (see "Debian package").
+Write-ups of the method live in docs/index.html, docs/sil.html and
+docs/blink6.html.
 
 AI-only fork, never upstream
 ----------------------------
@@ -46,14 +101,15 @@ QEMU declines any contribution that includes or derives from AI-generated
 content (docs/devel/code-provenance.rst, AGENTS.md). Nothing from this
 branch may be posted to qemu-devel or offered as an upstream patch. The
 fork is kept current with upstream QEMU, but changes only flow one way.
+It is not affiliated with the QEMU project or with NXP.
 
 Plan
 ----
 
-plans/qemu-mpc5744p.md is the plan of record: design decisions, milestones
-with TODO checkboxes (including the serial round-trip track), tests, the
-Status table and open items. Companion plans live in the sibling LLVM fork:
-plans/ppc-vle-e200.md (VLE/e200 toolchain) and plans/spe2pim.md (SPE2).
+plans/qemu-mpc5744p.md is the plan of record: design decisions,
+milestones, tests, the Status table and open items. Companion plans live
+in the sibling LLVM fork: plans/ppc-vle-e200.md (VLE/e200 toolchain) and
+plans/spe2pim.md (SPE2).
 
 Build
 -----
@@ -74,6 +130,26 @@ The stock ppc tests must keep passing on this branch (plan, T7):
 
     make check-qtest-ppc
     make check-functional-ppc
+
+Run a firmware image:
+
+    ./qemu-system-ppc -M devkit-mpc5744p \
+        -display none -monitor none \
+        -serial stdio \
+        -kernel firmware.elf
+
+SIL laboratory client
+---------------------
+
+From the source tree, or from a configured build directory:
+
+    make qemu-sil
+    make check-qemu-sil
+
+The release binary is tools/qemu-sil/target/release/qemu-sil.
+"make qemu-sil-clean" removes that target directory. The guest firmware
+under test does not link against this tool. The protocol is documented
+in docs/system/ppc/e200-sil.rst.
 
 Debian package
 --------------
