@@ -62,3 +62,11 @@ allwinner_a10_spi_tx(uint8_t byte) "write 0x%02x"
 allwinner_a10_spi_rx(uint8_t byte) "read 0x%02x"
 allwinner_a10_spi_read(const char* regname, uint32_t value) "reg[%s] => 0x%08x"
 allwinner_a10_spi_write(const char* regname, uint32_t value) "reg[%s] <= 0x%08x"
+
+# mpc57xx_dspi.c (e200 fork only)
+mpc57xx_dspi_read(const char *module, uint64_t addr, uint64_t data, unsigned size) "%s: [0x%02" PRIx64 "] -> 0x%" PRIx64 " (%u)"
+mpc57xx_dspi_write(const char *module, uint64_t addr, uint64_t data, unsigned size) "%s: [0x%02" PRIx64 "] <- 0x%" PRIx64 " (%u)"
+mpc57xx_dspi_frame(const char *module, uint32_t cmd) "%s: frame 0x%08" PRIx32
+mpc57xx_dspi_frame_done(const char *module, uint32_t cmd, uint32_t rx) "%s: frame 0x%08" PRIx32 " received 0x%04" PRIx32
+mpc57xx_dspi_sin(const char *module, int pad, const char *why) "%s: SIN pad %d: %s"
+mpc57xx_dspi_ssi(const char *module, uint32_t tx, uint32_t rx, const char *what) "%s: SSI 0x%04" PRIx32 " -> 0x%04" PRIx32 ": %s"
