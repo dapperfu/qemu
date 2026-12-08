@@ -1,9 +1,13 @@
 # QEMU emulator for the DEVKIT-MPC5744P (e200z4, VLE, Book E, SPE/SPE2): implementation plan
 
+**Superseded by [`plans/qemu-mpc5xxx-spc5.md`](qemu-mpc5xxx-spc5.md).** Keep this file as
+historical record of the MPC5744P-first milestones; do not treat it as
+authoritative for new work.
+
 Checkout: `/tun/projects/qemu`, `origin` = `github.com/dapperfu/qemu`, base
 `master` @ fbb87b0d35 (QEMU 11.1.92). Work branch: `e200-vle-mpc5744p`.
 
-This file is the plan of record for the emulator. The emulator exists for
+This file was the plan of record for the emulator. The emulator exists for
 serial round-trip testing: host-side tests talk to the firmware over the
 board's serial bus, and QEMU exposes that bus as a virtual serial port so
 the same tests run unchanged against QEMU and the real DEVKIT (D13, S1-S4).
