@@ -18,6 +18,7 @@
 
 #include "qemu/osdep.h"
 #include "libqtest.h"
+#include "qobject/qdict.h"
 
 #define SIUL2_PATH  "/machine/soc/siul2"
 
@@ -114,9 +115,16 @@ static void test_output(void)
 {
     QTestState *qts = qtest_init("-M devkit-mpc5744p");
     int pa3 = PAD('A', 3);
+    int pb6 = PAD('B', 6);
     int pb9 = PAD('B', 9);
 
     qtest_irq_intercept_out_named(qts, SIUL2_PATH, "pad-out");
+
+    /* PB9 is GPI[25], input only (Table 4-7): OBE does not make it drive */
+    qtest_writel(qts, MSCR(pb9), MSCR_OBE);
+    qtest_writew(qts, PGPDO(1), 0x0040);
+    g_assert_false(qtest_get_irq(qts, pb9));
+    qtest_writew(qts, PGPDO(1), 0);
 
     /* PDO does not reach the pad while the output buffer is off */
     qtest_writeb(qts, GPDO(pa3), 1);
@@ -136,21 +144,21 @@ static void test_output(void)
     g_assert_false(qtest_get_irq(qts, pa3));
     g_assert_cmphex(qtest_readb(qts, GPDO(pa3)), ==, 0);
 
-    qtest_writel(qts, MSCR(pb9), MSCR_OBE);
-    qtest_writew(qts, PGPDO(1), 0x0040);
-    g_assert_true(qtest_get_irq(qts, pb9));
-    g_assert_cmphex(qtest_readb(qts, GPDO(pb9)), ==, 1);
+    qtest_writel(qts, MSCR(pb6), MSCR_OBE);
+    qtest_writew(qts, PGPDO(1), 0x0200);
+    g_assert_true(qtest_get_irq(qts, pb6));
+    g_assert_cmphex(qtest_readb(qts, GPDO(pb6)), ==, 1);
     /* MPGPDO writes only the bits its mask selects and reads 0 */
-    qtest_writel(qts, MPGPDO(1), 0x8000FFBF);
-    g_assert_cmphex(qtest_readw(qts, PGPDO(1)), ==, 0x8040);
-    qtest_writel(qts, MPGPDO(1), 0x00400000);
+    qtest_writel(qts, MPGPDO(1), 0x8000FDFF);
+    g_assert_cmphex(qtest_readw(qts, PGPDO(1)), ==, 0x8200);
+    qtest_writel(qts, MPGPDO(1), 0x02000000);
     g_assert_cmphex(qtest_readw(qts, PGPDO(1)), ==, 0x8000);
-    g_assert_false(qtest_get_irq(qts, pb9));
+    g_assert_false(qtest_get_irq(qts, pb6));
     g_assert_cmphex(qtest_readl(qts, MPGPDO(1)), ==, 0);
 
     /* INV inverts what goes to the pad */
-    qtest_writel(qts, MSCR(pb9), MSCR_OBE | MSCR_INV);
-    g_assert_true(qtest_get_irq(qts, pb9));
+    qtest_writel(qts, MSCR(pb6), MSCR_OBE | MSCR_INV);
+    g_assert_true(qtest_get_irq(qts, pb6));
 
     /* A pad handed to another module is not driven from PDO */
     qtest_writeb(qts, GPDO(pa3), 1);
@@ -270,6 +278,64 @@ static void test_pin_table(void)
     qtest_quit(qts);
 }
 
+/* pad-drive: what a pad puts on its board net (hw/gpio/mpc57xx_siul2.h) */
+#define DRIVE_NONE      0x00
+#define DRIVE_LOW       0x01
+#define DRIVE_HIGH      0x02
+#define DRIVE_PERIPH    0x03
+#define DRIVE_PULL_DOWN 0x08
+#define DRIVE_PULL_UP   0x10
+#define DRIVE_IBE       0x20
+#define DRIVE_NULL      0x40
+#define LEVEL_UNDEFINED 2
+
+static int pad_drive(QTestState *qts, int pad)
+{
+    g_autofree char *prop = g_strdup_printf("drive[%d]", pad);
+    QDict *rsp = qtest_qmp(qts, "{ 'execute': 'qom-get', 'arguments': "
+                           "{ 'path': %s, 'property': %s } }",
+                           SIUL2_PATH, prop);
+    int val = qdict_get_int(rsp, "return");
+
+    qobject_unref(rsp);
+    return val;
+}
+
+static void test_pad_drive(void)
+{
+    QTestState *qts = qtest_init("-M devkit-mpc5744p");
+    int pa3 = PAD('A', 3), pa0 = PAD('A', 0);
+
+    /* GPIO output, push-pull: the PDO bit drives the net */
+    qtest_writel(qts, MSCR(pa3), MSCR_OBE | MSCR_IBE);
+    g_assert_cmpint(pad_drive(qts, pa3), ==, DRIVE_LOW | DRIVE_IBE);
+    qtest_writeb(qts, GPDO(pa3), 1);
+    g_assert_cmpint(pad_drive(qts, pa3), ==,
+                    DRIVE_HIGH | DRIVE_IBE);
+    /* Open drain lets go of a 1 (16.2.11 ODE) */
+    qtest_writel(qts, MSCR(pa3), MSCR_OBE | MSCR_ODE | MSCR_PUE | MSCR_PUS);
+    g_assert_cmpint(pad_drive(qts, pa3), ==,
+                    DRIVE_NONE | DRIVE_PULL_UP);
+    /* A module function owns the pad: ETC3 of eTimer_0 (Table 4-7) */
+    qtest_writel(qts, MSCR(pa3), MSCR_OBE | MSCR_PUE | 1);
+    g_assert_cmpint(pad_drive(qts, pa3), ==,
+                    DRIVE_PERIPH | DRIVE_PULL_DOWN);
+    /* A reserved SSS is the null state, whatever else the MSCR says */
+    qtest_writel(qts, MSCR(pa0), MSCR_OBE | MSCR_IBE | 3);
+    g_assert_cmpint(pad_drive(qts, pa0), ==, DRIVE_NULL);
+
+    /*
+     * A net the board cannot resolve reads as 0, which is no level the
+     * chip promises; the board is told about the read.
+     */
+    qtest_writel(qts, MSCR(pa0), MSCR_IBE);
+    pad_in(qts, pa0, 1);
+    g_assert_cmphex(qtest_readb(qts, GPDI(pa0)), ==, 1);
+    pad_in(qts, pa0, LEVEL_UNDEFINED);
+    g_assert_cmphex(qtest_readb(qts, GPDI(pa0)), ==, 0);
+    qtest_quit(qts);
+}
+
 static void test_external_interrupts(void)
 {
     QTestState *qts = qtest_init("-M devkit-mpc5744p");
@@ -334,6 +400,7 @@ int main(int argc, char **argv)
     qtest_add_func("/mpc5744p/siul2/input", test_input);
     qtest_add_func("/mpc5744p/siul2/access-sizes", test_access_sizes);
     qtest_add_func("/mpc5744p/siul2/pin-table", test_pin_table);
+    qtest_add_func("/mpc5744p/siul2/pad-drive", test_pad_drive);
     qtest_add_func("/mpc5744p/siul2/external-interrupts",
                    test_external_interrupts);
     return g_test_run();

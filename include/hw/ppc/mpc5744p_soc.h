@@ -15,7 +15,7 @@
 #include "hw/core/clock.h"
 #include "hw/adc/mpc5744p_adc.h"
 #include "hw/char/mpc5744p_linflexd.h"
-#include "hw/gpio/mpc5744p_siul2.h"
+#include "hw/gpio/mpc57xx_siul2.h"
 #include "hw/intc/mpc5744p_intc.h"
 #include "hw/misc/e200_testdev.h"
 #include "hw/misc/mpc5744p_sscm.h"
@@ -106,7 +106,7 @@ struct MPC5744PSoCState {
     MPC5744PPITState pit;
     MPC5744PFlexCANState flexcan[MPC5744P_NUM_FLEXCAN];
     MPC5744PADCState adc1;
-    MPC5744PSIUL2State siul2;
+    MPC57xxSIUL2State siul2;
     MPC5744PSSCMState sscm;
     E200TestDevState testdev;
 };

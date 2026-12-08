@@ -443,7 +443,7 @@ static void mpc5744p_soc_realize(DeviceState *dev, Error **errp)
         return;
     }
     sysbus_mmio_map(SYS_BUS_DEVICE(&s->siul2), 0, MPC5744P_SIUL2_BASE);
-    for (i = 0; i < MPC5744P_SIUL2_NUM_IRQS; i++) {
+    for (i = 0; i < MPC57XX_SIUL2_NUM_IRQS; i++) {
         sysbus_connect_irq(SYS_BUS_DEVICE(&s->siul2), i,
                            mpc5744p_intc_in(s, MPC5744P_IRQ_SIUL2_EIRQ0 + i));
     }

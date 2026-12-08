@@ -41,5 +41,5 @@ config ALLWINNER_GPIO
     bool
 
 # e200 fork only
-config MPC5744P_SIUL2
+config MPC57XX_SIUL2
     bool

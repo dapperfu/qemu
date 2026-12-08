@@ -99,7 +99,7 @@ typedef struct DevkitMPC5744PMachineState {
     CanBusState *canbus[MPC5744P_NUM_FLEXCAN];
 } DevkitMPC5744PMachineState;
 
-#define PAD(port, n)        MPC5744P_SIUL2_PAD(port, n)
+#define PAD(port, n)        MPC57XX_SIUL2_PAD(port, n)
 
 /* The RGB LED: each cathode on a pad, the anodes on the supply */
 static const struct {
@@ -171,9 +171,9 @@ static void devkit_create_sil(DevkitMPC5744PMachineState *dms, LEDState **led)
                                                 i % 16);
 
         e200_sil_add_pin(sil, name, devkit_pad_net(i),
-                         qdev_get_gpio_in_named(siul2, MPC5744P_SIUL2_PAD_IN,
+                         qdev_get_gpio_in_named(siul2, MPC57XX_SIUL2_PAD_IN,
                                                 i),
-                         mpc5744p_siul2_pad_level(&dms->soc.siul2, i));
+                         mpc57xx_siul2_pad_level(&dms->soc.siul2, i));
     }
     for (i = 0; i < MPC5744P_ADC_NUM_CHANNELS; i++) {
         g_autofree char *name = g_strdup_printf("ADC1_AN%d", i);
@@ -188,7 +188,7 @@ static void devkit_create_sil(DevkitMPC5744PMachineState *dms, LEDState **led)
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
 
     for (i = 0; i < MPC5744P_SIUL2_NUM_PADS; i++) {
-        qdev_connect_gpio_out_named(siul2, MPC5744P_SIUL2_PAD_OUT, i,
+        qdev_connect_gpio_out_named(siul2, MPC57XX_SIUL2_PAD_OUT, i,
                                     qdev_get_gpio_in_named(dev,
                                                            E200_SIL_PIN_IN,
                                                            i));
@@ -240,7 +240,7 @@ static void devkit_set_sw(DevkitMPC5744PMachineState *dms, int n, bool pressed)
     /* Before the machine is built the value waits in dms->sw */
     if (dms->built) {
         qemu_set_irq(qdev_get_gpio_in_named(DEVICE(&dms->soc.siul2),
-                                            MPC5744P_SIUL2_PAD_IN,
+                                            MPC57XX_SIUL2_PAD_IN,
                                             devkit_sw_pad[n]), pressed);
     }
 }
@@ -293,10 +293,10 @@ static void devkit_mpc5744p_init(MachineState *machine)
                                    devkit_leds[i].color, devkit_leds[i].desc);
 
         /* An undriven pad sits at the supply, on the other side of the LED */
-        qemu_irq_raise(qdev_get_gpio_in_named(siul2, MPC5744P_SIUL2_PAD_IN,
+        qemu_irq_raise(qdev_get_gpio_in_named(siul2, MPC57XX_SIUL2_PAD_IN,
                                               devkit_leds[i].pad));
         if (!dms->sil_chardev) {
-            qdev_connect_gpio_out_named(siul2, MPC5744P_SIUL2_PAD_OUT,
+            qdev_connect_gpio_out_named(siul2, MPC57XX_SIUL2_PAD_OUT,
                                         devkit_leds[i].pad,
                                         qdev_get_gpio_in(DEVICE(led[i]), 0));
         }
@@ -374,7 +374,7 @@ static void devkit_get_led(Object *obj, Visitor *v, const char *name,
 {
     DevkitMPC5744PMachineState *dms = DEVKIT_MPC5744P_MACHINE(obj);
     int pad = devkit_leds[(uintptr_t)opaque].pad;
-    bool lit = dms->built && !mpc5744p_siul2_pad_level(&dms->soc.siul2, pad);
+    bool lit = dms->built && !mpc57xx_siul2_pad_level(&dms->soc.siul2, pad);
 
     visit_type_bool(v, name, &lit, errp);
 }
