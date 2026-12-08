@@ -34,7 +34,21 @@
  * level and adds no level of its own (its leakage through the series
  * resistor is not modelled); level translators conduct both ways with no
  * delay, and their output drive and 5 V option are not modelled; a module
- * that owns a pad (DRIVE_PERIPH) has no modelled level.
+ * that owns a pad (DRIVE_PERIPH) has no modelled level unless it gives
+ * the board the level of that output (e200_board_set_periph_output).
+ *
+ * Module outputs: a module that models its pins (the DSPI) registers each
+ * output by the names of the chip's pin table, "DSPI2" and "SCK", and
+ * sets its level. A pad whose MSCR hands its output buffer to a module
+ * (DRIVE_PERIPH) carries that level, as a class 1 driver, only while the
+ * MSCR routes that very output; a pad routed to an output the module
+ * does not model stays PERIPH. So the firmware's pin multiplexing alone
+ * decides whether a module's signal reaches a net.
+ *
+ * Part drivers: lab devices that are not in the netlist (an I2C target,
+ * an SPI peripheral, their pull-up resistors) put class 1 or class 3
+ * sources on nets through drivers of their own, so that they and the
+ * harness never overwrite each other.
  *
  * Copyright (c) 2026 the e200 fork authors.
  *
@@ -128,6 +142,66 @@ bool e200_board_parse_fault(const char *name, E200BoardFault *f)
 static int num_nets(E200BoardState *s)
 {
     return s->desc->num_nets;
+}
+
+E200BoardFault e200_board_fault(E200BoardState *s, int net)
+{
+    return s->fault[net];
+}
+
+int e200_board_pad_net(E200BoardState *s, int pad)
+{
+    int i;
+
+    for (i = 0; i < num_nets(s); i++) {
+        if (s->desc->nets[i].pad == pad) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int find_pad_net(E200BoardState *s, const char *name)
+{
+    int i;
+
+    for (i = 0; i < num_nets(s); i++) {
+        int pad = s->desc->nets[i].pad;
+
+        if (pad >= 0 && !strcmp(e200_board_pad_name(s, pad), name)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+int e200_board_find_signal(E200BoardState *s, const char *name)
+{
+    int conn;
+
+    if (g_str_has_prefix(name, "net:")) {
+        return e200_board_find_net(s, name + 4);
+    }
+    if (g_str_has_prefix(name, "pad:")) {
+        return find_pad_net(s, name + 4);
+    }
+    if (g_str_has_prefix(name, "conn:")) {
+        conn = e200_board_find_conn(s, name + 5);
+        return conn < 0 ? -1 : s->desc->conns[conn].net;
+    }
+    conn = e200_board_find_conn(s, name);
+    if (conn >= 0) {
+        return s->desc->conns[conn].net;
+    }
+    if (e200_board_find_net(s, name) >= 0) {
+        return e200_board_find_net(s, name);
+    }
+    return find_pad_net(s, name);
+}
+
+E200BoardState *e200_board_get(void)
+{
+    return E200_BOARD(object_resolve_path_type("", TYPE_E200_BOARD, NULL));
 }
 
 int e200_board_find_net(E200BoardState *s, const char *name)
@@ -334,6 +408,39 @@ static void add_analog(E200BoardState *s, GArray *src, int cls, int64_t uv)
     g_array_append_val(src, x);
 }
 
+/* The registered module output that the MSCR of @pad routes, or -1 */
+static int routed_output(E200BoardState *s, int pad)
+{
+    const char *module, *signal;
+    int i;
+
+    if (!s->pad_ops.periph ||
+        !s->pad_ops.periph(s->pad_ops.opaque, pad, &module, &signal)) {
+        return -1;
+    }
+    for (i = 0; i < s->periph_outputs->len; i++) {
+        E200BoardPeriphOutput *o = &g_array_index(s->periph_outputs,
+                                                  E200BoardPeriphOutput, i);
+
+        if (!strcmp(o->module, module) && !strcmp(o->signal, signal)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* What the module that owns @pad puts on it: 0, 1 or E200_BOARD_PERIPH_* */
+static int periph_level(E200BoardState *s, int pad)
+{
+    int out = routed_output(s, pad);
+
+    if (out < 0) {
+        return E200_BOARD_PERIPH_UNKNOWN;
+    }
+    return g_array_index(s->periph_outputs, E200BoardPeriphOutput,
+                         out).level;
+}
+
 /* Everything on the nets of node @root */
 static void collect(E200BoardState *s, int root, GArray *src)
 {
@@ -374,8 +481,13 @@ static void collect(E200BoardState *s, int root, GArray *src)
             case MPC57XX_SIUL2_DRIVE_PERIPH: {
                 Source x = { .cls = CLASS_STRONG, .periph = true,
                              .value = -1 };
+                int level = periph_level(s, d->nets[i].pad);
 
-                g_array_append_val(src, x);
+                if (level >= 0) {
+                    add_digital(src, CLASS_STRONG, level);
+                } else if (level == E200_BOARD_PERIPH_UNKNOWN) {
+                    g_array_append_val(src, x);
+                }
                 break;
             }
             }
@@ -394,6 +506,27 @@ static void collect(E200BoardState *s, int root, GArray *src)
             break;
         case E200_BOARD_DRIVE_ANALOG:
             add_analog(s, src, CLASS_STRONG, s->ext[i].uv);
+            break;
+        default:
+            break;
+        }
+    }
+    for (i = 0; i < s->part_drives->len; i++) {
+        E200BoardPartDrive *p = &g_array_index(s->part_drives,
+                                               E200BoardPartDrive, i);
+
+        if (s->node[p->net] != root) {
+            continue;
+        }
+        switch (p->drive.kind) {
+        case E200_BOARD_DRIVE_STRONG:
+            add_digital(src, CLASS_STRONG, p->drive.value);
+            break;
+        case E200_BOARD_DRIVE_WEAK:
+            add_digital(src, CLASS_WEAK, p->drive.value);
+            break;
+        case E200_BOARD_DRIVE_ANALOG:
+            add_analog(s, src, CLASS_STRONG, p->drive.uv);
             break;
         default:
             break;
@@ -643,7 +776,12 @@ static void resolve(E200BoardState *s)
             } else {
                 level = MPC57XX_SIUL2_LEVEL_UNDEFINED;
             }
-            qemu_set_irq(s->pad_in[line++], level);
+            /* The SIUL2 hears a level once, not at every pass */
+            if (s->pad_in_level[line] != level) {
+                s->pad_in_level[line] = level;
+                qemu_set_irq(s->pad_in[line], level);
+            }
+            line++;
         }
     } while (s->resolve_again);
     s->resolving = false;
@@ -760,6 +898,80 @@ void e200_board_set_xcvr_idle(E200BoardState *s, int xcvr, bool idle)
     with_cause(s, E200_BOARD_CAUSE_CONFIG, -1);
 }
 
+int e200_board_add_periph_output(E200BoardState *s, const char *module,
+                                 const char *signal)
+{
+    E200BoardPeriphOutput o = {
+        .module = g_strdup(module),
+        .signal = g_strdup(signal),
+        .level = E200_BOARD_PERIPH_UNKNOWN,
+    };
+    int i;
+
+    for (i = 0; i < s->periph_outputs->len; i++) {
+        E200BoardPeriphOutput *x = &g_array_index(s->periph_outputs,
+                                                  E200BoardPeriphOutput, i);
+
+        if (!strcmp(x->module, module) && !strcmp(x->signal, signal)) {
+            g_free(o.module);
+            g_free(o.signal);
+            return i;
+        }
+    }
+    g_array_append_val(s->periph_outputs, o);
+    return s->periph_outputs->len - 1;
+}
+
+void e200_board_set_periph_output(E200BoardState *s, int out, int level)
+{
+    E200BoardPeriphOutput *o = &g_array_index(s->periph_outputs,
+                                              E200BoardPeriphOutput, out);
+
+    if (o->level != level) {
+        o->level = level;
+        with_cause(s, E200_BOARD_CAUSE_PAD, -1);
+    }
+}
+
+int e200_board_periph_net(E200BoardState *s, int out)
+{
+    int net;
+
+    for (net = 0; net < num_nets(s); net++) {
+        int pad = s->desc->nets[net].pad;
+
+        if (pad >= 0 && s->fault[net] != E200_BOARD_FAULT_OPEN &&
+            (s->pad_drive[net] & MPC57XX_SIUL2_DRIVE_MASK) ==
+            MPC57XX_SIUL2_DRIVE_PERIPH && routed_output(s, pad) == out) {
+            return net;
+        }
+    }
+    return -1;
+}
+
+int e200_board_add_part_drive(E200BoardState *s, int net, const char *owner)
+{
+    E200BoardPartDrive p = { .net = net, .owner = g_strdup(owner) };
+
+    assert(net >= 0 && net < num_nets(s));
+    g_array_append_val(s->part_drives, p);
+    return s->part_drives->len - 1;
+}
+
+void e200_board_part_drive(E200BoardState *s, int drv,
+                           const E200BoardDrive *d)
+{
+    E200BoardPartDrive *p = &g_array_index(s->part_drives,
+                                           E200BoardPartDrive, drv);
+
+    if (p->drive.kind == d->kind && p->drive.value == d->value &&
+        p->drive.uv == d->uv) {
+        return;
+    }
+    p->drive = *d;
+    with_cause(s, E200_BOARD_CAUSE_PART, -1);
+}
+
 E200BoardValue e200_board_value(E200BoardState *s, int net)
 {
     return s->value[net];
@@ -838,6 +1050,10 @@ void e200_board_set_desc(E200BoardState *s, const E200BoardDesc *desc,
         s->xcvr_idle[i] = true;
     }
     s->pad_in = g_new0(qemu_irq, MAX(pads, 1));
+    s->pad_in_level = g_new(int, MAX(pads, 1));
+    for (i = 0; i < pads; i++) {
+        s->pad_in_level[i] = INT_MIN;
+    }
     qdev_init_gpio_in_named(DEVICE(s), board_pad_drive, E200_BOARD_PAD_DRIVE,
                             pads);
     qdev_init_gpio_out_named(DEVICE(s), s->pad_in, E200_BOARD_PAD_LEVEL,
@@ -850,6 +1066,22 @@ static const char *siul2_pad_name(void *opaque, int pad)
 
     mpc57xx_siul2_pad_info(opaque, pad, &info);
     return info.pad ? info.pad->name : "?";
+}
+
+static bool siul2_pad_periph(void *opaque, int pad, const char **module,
+                             const char **signal)
+{
+    MPC57xxPadInfo info;
+
+    mpc57xx_siul2_pad_info(opaque, pad, &info);
+    if (!info.function || (info.drive & MPC57XX_SIUL2_NULL_STATE) ||
+        (info.drive & MPC57XX_SIUL2_DRIVE_MASK) !=
+        MPC57XX_SIUL2_DRIVE_PERIPH) {
+        return false;
+    }
+    *module = info.function->module;
+    *signal = info.function->signal;
+    return true;
 }
 
 static void siul2_pad_function(void *opaque, int pad, char *buf, size_t len)
@@ -894,6 +1126,7 @@ void e200_board_init_siul2(E200BoardState *s, const E200BoardDesc *desc,
         .function = siul2_pad_function,
         .lqfp = siul2_pad_lqfp,
         .ball = siul2_pad_ball,
+        .periph = siul2_pad_periph,
         .opaque = siul2,
     };
 
@@ -920,6 +1153,8 @@ void e200_board_wire_siul2(E200BoardState *s, MPC57xxSIUL2State *siul2)
         s->pad_drive[net] = siul2->drive[pad];
         line++;
     }
+    /* The chip's modules find the board that their pads are on here */
+    object_property_add_const_link(OBJECT(siul2), "e200-board", OBJECT(s));
     with_cause(s, E200_BOARD_CAUSE_CONFIG, -1);
 }
 
@@ -990,6 +1225,9 @@ static void board_init(Object *obj)
     E200BoardState *s = E200_BOARD(obj);
 
     s->analog_sinks = g_array_new(false, true, sizeof(E200BoardAnalogSink));
+    s->periph_outputs = g_array_new(false, true,
+                                    sizeof(E200BoardPeriphOutput));
+    s->part_drives = g_array_new(false, true, sizeof(E200BoardPartDrive));
 }
 
 static const VMStateDescription board_vmstate = {
