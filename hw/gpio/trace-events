@@ -63,3 +63,4 @@ mpc5744p_siul2_read(uint64_t addr, unsigned size, uint32_t val) "addr 0x%04" PRI
 mpc5744p_siul2_write(uint64_t addr, unsigned size, uint64_t val) "addr 0x%04" PRIx64 " size %u <- 0x%" PRIx64
 mpc5744p_siul2_pad(int port, int pin, int level) "P%c%d = %d"
 mpc5744p_siul2_eirq(uint32_t events) "EIF 0x%08" PRIx32
+mpc5744p_siul2_mscr(const char *pad, unsigned sss, const char *signal, const char *module) "%s SSS %u: %s (%s)"

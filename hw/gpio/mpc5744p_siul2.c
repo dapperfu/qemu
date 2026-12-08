@@ -5,14 +5,19 @@
  * Written with AI assistance; under docs/devel/code-provenance.rst it must
  * never be submitted to upstream QEMU.
  *
- * Reference: MPC5744PRM Rev. 6 chapter 16, the pin muxing of Table 4-7 and
- * the chip configuration of 7.4.1.
+ * Reference: MPC5744PRM Rev. 6 chapter 16, the pin muxing of Table 4-7,
+ * the ports without a pad of Table 4-8 and the chip configuration of 7.4.1.
  *
  * Modelled:
  *   - MIDR1/MIDR2, from the properties "midr1" and "midr2" (the defaults
  *     are the 144 LQFP, mask 1N15P values of 7.4.1.2);
  *   - MSCR0-154 and IMCR32-233. Of the pad controls OBE, ODE, IBE, PUE,
- *     PUS, INV and SSS act on the pad; the others only keep their value;
+ *     PUS, INV and SSS act on the pad; the others only keep their value.
+ *     The MSCR of a port that has no pad (Table 4-8) gives a bus error
+ *     (4.3.5), and an SSS value that Table 4-7 has as reserved puts the
+ *     pad in the null state, both buffers off (Table 4-7, footnote 1).
+ *     The pads and their functions are in mpc5744p_pinmux.c.inc, which
+ *     plans/tools/mpc5744p_pinmux.py writes from the manual;
  *   - GPDO, GPDI, PGPDO, PGPDI and MPGPDO, with the access sizes of
  *     16.2.13-16.2.17;
  *   - the 32 external interrupts: the REQ pads of Table 4-7, selected by
@@ -109,6 +114,49 @@
 
 #define PAD(port, n)    MPC5744P_SIUL2_PAD(port, n)
 
+typedef struct MPC5744PPad {
+    uint8_t mscr;
+    const char *name;
+    uint8_t lqfp144;
+    const char *bga257;
+} MPC5744PPad;
+
+typedef struct MPC5744PPadFunction {
+    uint8_t mscr;
+    uint8_t sss;
+    const char *signal;
+    const char *module;
+    const char *dir;
+} MPC5744PPadFunction;
+
+#include "mpc5744p_pinmux.c.inc"
+
+/* The pads by MSCR number, NULL where Table 4-8 has no pad */
+static const MPC5744PPad *siul2_pads[MPC5744P_SIUL2_NUM_PADS];
+/* The SSS values of each MSCR that select a function, one bit each */
+static uint16_t siul2_sss_valid[MPC5744P_SIUL2_NUM_PADS];
+
+static const MPC5744PPadFunction *siul2_pad_function(unsigned pad,
+                                                     unsigned sss)
+{
+    size_t i;
+
+    for (i = 0; i < ARRAY_SIZE(mpc5744p_pad_functions); i++) {
+        const MPC5744PPadFunction *f = &mpc5744p_pad_functions[i];
+
+        if (f->mscr == pad && f->sss == sss) {
+            return f;
+        }
+    }
+    return NULL;
+}
+
+/* A reserved function leaves the pad with both buffers off */
+static bool siul2_null_state(MPC5744PSIUL2State *s, unsigned pad)
+{
+    return !(siul2_sss_valid[pad] & (1u << (s->mscr[pad] & MSCR_SSS)));
+}
+
 /* The pad of each REQ pin (Table 4-7) */
 static const uint8_t siul2_req_pad[MPC5744P_SIUL2_NUM_EIRQ] = {
     PAD('A', 0),  PAD('A', 1),  PAD('A', 2),  PAD('A', 3),
@@ -154,7 +202,8 @@ static bool siul2_resolve_pad(MPC5744PSIUL2State *s, unsigned pad)
 /* What the input buffer of the pad gives the chip */
 static bool siul2_pdi(MPC5744PSIUL2State *s, unsigned pad)
 {
-    return (s->mscr[pad] & MSCR_IBE) && s->level[pad];
+    return (s->mscr[pad] & MSCR_IBE) && !siul2_null_state(s, pad) &&
+           s->level[pad];
 }
 
 bool mpc5744p_siul2_pad_level(MPC5744PSIUL2State *s, unsigned pad)
@@ -282,6 +331,13 @@ static void siul2_data_write(MPC5744PSIUL2State *s, hwaddr addr, uint8_t val)
     /* GPDI and PGPDI are read-only */
 }
 
+/* The MSCR of a port without a pad: any access is a bus error (4.3.5) */
+static bool siul2_no_pad(hwaddr reg)
+{
+    return reg >= A_MSCR && reg < A_MSCR_END &&
+           !siul2_pads[(reg - A_MSCR) / 4];
+}
+
 /* Registers that take 32-bit accesses only (writes only for the MSCRs) */
 static bool siul2_word_only(hwaddr reg, bool is_write)
 {
@@ -339,7 +395,11 @@ static MemTxResult siul2_read(void *opaque, hwaddr addr, uint64_t *data,
     uint32_t val = 0;
     unsigned i;
 
-    if (siul2_is_data(addr)) {
+    if (siul2_no_pad(reg)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "mpc5744p-siul2: read of MSCR%u, "
+                      "which has no pad\n", (unsigned)(reg - A_MSCR) / 4);
+        return MEMTX_ERROR;
+    } else if (siul2_is_data(addr)) {
         for (i = 0; i < size; i++) {
             val = (val << 8) | siul2_data_read(s, addr + i);
         }
@@ -358,6 +418,7 @@ static MemTxResult siul2_read(void *opaque, hwaddr addr, uint64_t *data,
 static void siul2_reg_write(MPC5744PSIUL2State *s, hwaddr reg, uint32_t val,
                             uint32_t bmask)
 {
+    const MPC5744PPadFunction *fn;
     uint32_t mask, port;
     unsigned idx;
 
@@ -397,7 +458,12 @@ static void siul2_reg_write(MPC5744PSIUL2State *s, hwaddr reg, uint32_t val,
         s->ifmcr[(reg - A_IFMCR) / 4] = val & FILTER_MASK;
         break;
     case A_MSCR ... A_MSCR_END - 4:
-        s->mscr[(reg - A_MSCR) / 4] = val & MSCR_WMASK;
+        idx = (reg - A_MSCR) / 4;
+        s->mscr[idx] = val & MSCR_WMASK;
+        fn = siul2_pad_function(idx, val & MSCR_SSS);
+        trace_mpc5744p_siul2_mscr(siul2_pads[idx]->name, val & MSCR_SSS,
+                                  fn ? fn->signal : "reserved",
+                                  fn ? fn->module : "null state");
         break;
     case A_IMCR ... A_IMCR_END - 4:
         s->imcr[(reg - A_IMCR) / 4] = val & IMCR_WMASK;
@@ -431,7 +497,11 @@ static MemTxResult siul2_write(void *opaque, hwaddr addr, uint64_t data,
     unsigned i;
 
     trace_mpc5744p_siul2_write(addr, size, data);
-    if (siul2_is_data(addr)) {
+    if (siul2_no_pad(reg)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "mpc5744p-siul2: write of MSCR%u, "
+                      "which has no pad\n", (unsigned)(reg - A_MSCR) / 4);
+        return MEMTX_ERROR;
+    } else if (siul2_is_data(addr)) {
         for (i = 0; i < size; i++) {
             siul2_data_write(s, addr + i, data >> (8 * (size - 1 - i)));
         }
@@ -545,6 +615,15 @@ static void siul2_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     ResettableClass *rc = RESETTABLE_CLASS(klass);
+    size_t i;
+
+    for (i = 0; i < ARRAY_SIZE(mpc5744p_pads); i++) {
+        siul2_pads[mpc5744p_pads[i].mscr] = &mpc5744p_pads[i];
+    }
+    for (i = 0; i < ARRAY_SIZE(mpc5744p_pad_functions); i++) {
+        siul2_sss_valid[mpc5744p_pad_functions[i].mscr] |=
+            1u << mpc5744p_pad_functions[i].sss;
+    }
 
     dc->desc = "MPC5744P SIUL2 (e200 fork)";
     dc->vmsd = &vmstate_siul2;

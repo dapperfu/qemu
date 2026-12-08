@@ -53,6 +53,26 @@
 /* REQ0 is PA0 and REQ9 is PA10 (Table 4-7) */
 #define IMCR_REQ(n)     IMCR(173 + (n))
 
+/* The ports below J[10] that have no pad (MPC5744PRM Table 4-8) */
+static const uint8_t no_pad[] = {
+    PAD('C', 3),  PAD('C', 8),  PAD('C', 9),  PAD('D', 13), PAD('D', 15),
+    PAD('E', 1),  PAD('E', 3),  PAD('E', 8),  PAD('F', 1),  PAD('F', 2),
+    PAD('G', 0),  PAD('G', 1),  PAD('G', 12), PAD('G', 13), PAD('G', 14),
+    PAD('G', 15), PAD('H', 0),  PAD('H', 1),  PAD('H', 2),  PAD('H', 3),
+};
+
+static bool has_pad(int pad)
+{
+    int i;
+
+    for (i = 0; i < ARRAY_SIZE(no_pad); i++) {
+        if (no_pad[i] == pad) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void pad_in(QTestState *qts, int pad, int level)
 {
     qtest_set_irq_in(qts, SIUL2_PATH, "pad-in", pad, level);
@@ -69,7 +89,9 @@ static void test_reset_values(void)
     g_assert_cmphex(qtest_readl(qts, DIRER0), ==, 0);
     g_assert_cmphex(qtest_readl(qts, IFCPR), ==, 0);
     for (i = 0; i < NUM_PADS; i++) {
-        g_assert_cmphex(qtest_readl(qts, MSCR(i)), ==, MSCR_RESET);
+        if (has_pad(i)) {
+            g_assert_cmphex(qtest_readl(qts, MSCR(i)), ==, MSCR_RESET);
+        }
         g_assert_cmphex(qtest_readb(qts, GPDO(i)), ==, 0);
     }
     for (i = 32; i < 234; i++) {
@@ -213,6 +235,41 @@ static void test_access_sizes(void)
     qtest_quit(qts);
 }
 
+/* The pads and their functions follow MPC5744PRM Tables 4-7 and 4-8 */
+static void test_pin_table(void)
+{
+    QTestState *qts = qtest_init("-M devkit-mpc5744p");
+    int pa0 = PAD('A', 0), pc2 = PAD('C', 2), pc4 = PAD('C', 4);
+    int i;
+
+    /* 4.3.5: the MSCR of a port without a pad is not there to write */
+    for (i = 0; i < ARRAY_SIZE(no_pad); i++) {
+        qtest_writel(qts, MSCR(no_pad[i]), MSCR_IBE);
+        pad_in(qts, no_pad[i], 1);
+        g_assert_cmphex(qtest_readb(qts, GPDI(no_pad[i])), ==, 0);
+    }
+    /* Its neighbours on both sides are */
+    qtest_writel(qts, MSCR(pc2), MSCR_IBE);
+    g_assert_cmphex(qtest_readl(qts, MSCR(pc2)), ==, MSCR_IBE);
+    qtest_writel(qts, MSCR(pc4), MSCR_IBE);
+    g_assert_cmphex(qtest_readl(qts, MSCR(pc4)), ==, MSCR_IBE);
+    /* NMI_B has the last MSCR */
+    g_assert_cmphex(qtest_readl(qts, MSCR(154)), ==, MSCR_RESET);
+
+    /*
+     * Table 4-7, A[0]: SSS 0 is GPIO[0], 1 is ETC0, 2 is SCK and 3 to 15
+     * are reserved. Footnote 1: a reserved function turns the input and
+     * the output buffer off.
+     */
+    pad_in(qts, pa0, 1);
+    for (i = 0; i < 16; i++) {
+        qtest_writel(qts, MSCR(pa0), MSCR_IBE | i);
+        g_assert_cmphex(qtest_readl(qts, MSCR(pa0)), ==, MSCR_IBE | i);
+        g_assert_cmphex(qtest_readb(qts, GPDI(pa0)), ==, i < 3);
+    }
+    qtest_quit(qts);
+}
+
 static void test_external_interrupts(void)
 {
     QTestState *qts = qtest_init("-M devkit-mpc5744p");
@@ -276,6 +333,7 @@ int main(int argc, char **argv)
     qtest_add_func("/mpc5744p/siul2/output", test_output);
     qtest_add_func("/mpc5744p/siul2/input", test_input);
     qtest_add_func("/mpc5744p/siul2/access-sizes", test_access_sizes);
+    qtest_add_func("/mpc5744p/siul2/pin-table", test_pin_table);
     qtest_add_func("/mpc5744p/siul2/external-interrupts",
                    test_external_interrupts);
     return g_test_run();
