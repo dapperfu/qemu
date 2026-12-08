@@ -165,6 +165,7 @@ config MPC5744P_SOC
     select MPC5744P_FLEXCAN
     select MPC5744P_ADC
     select MPC57XX_SIUL2
+    select MPC57XX_DSPI
     select E200_TESTDEV
     select UNIMP
 

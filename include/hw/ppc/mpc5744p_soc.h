@@ -20,6 +20,7 @@
 #include "hw/misc/e200_testdev.h"
 #include "hw/misc/mpc5744p_sscm.h"
 #include "hw/net/mpc5744p_flexcan.h"
+#include "hw/ssi/mpc57xx_dspi.h"
 #include "hw/timer/mpc5744p_pit.h"
 #include "hw/watchdog/mpc5744p_swt.h"
 #include "target/ppc/cpu-qom.h"
@@ -52,6 +53,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(MPC5744PSoCState, MPC5744P_SOC)
 #define MPC5744P_INTC_BASE          0xFC040000
 #define MPC5744P_SWT0_BASE          0xFC050000
 #define MPC5744P_ADC1_BASE          0xFFE04000
+#define MPC5744P_DSPI0_BASE         0xFFE70000
+#define MPC5744P_DSPI1_BASE         0xFFE74000
+#define MPC5744P_DSPI2_BASE         0xFBE70000
+#define MPC5744P_DSPI3_BASE         0xFBE74000
 #define MPC5744P_CAN0_BASE          0xFFEC0000
 #define MPC5744P_CAN_STRIDE         0x4000
 #define MPC5744P_PIT0_BASE          0xFFF84000
@@ -65,10 +70,13 @@ OBJECT_DECLARE_SIMPLE_TYPE(MPC5744PSoCState, MPC5744P_SOC)
 
 #define MPC5744P_NUM_LINFLEXD       2
 #define MPC5744P_NUM_FLEXCAN        3
+#define MPC5744P_NUM_DSPI           4
 
 /* INTC vectors (MPC5744PRM Table 7-16) */
 #define MPC5744P_IRQ_PIT0_CH0       226
 #define MPC5744P_IRQ_SIUL2_EIRQ0     243
+#define MPC5744P_IRQ_DSPI0          259
+#define MPC5744P_IRQ_DSPI_STRIDE    9
 #define MPC5744P_IRQ_LINFLEXD0      376
 #define MPC5744P_IRQ_LINFLEXD_STRIDE 4
 #define MPC5744P_IRQ_ADC1_EOC        500
@@ -105,6 +113,7 @@ struct MPC5744PSoCState {
     MPC5744PINTCState intc;
     MPC5744PPITState pit;
     MPC5744PFlexCANState flexcan[MPC5744P_NUM_FLEXCAN];
+    MPC57xxDSPIState dspi[MPC5744P_NUM_DSPI];
     MPC5744PADCState adc1;
     MPC57xxSIUL2State siul2;
     MPC5744PSSCMState sscm;
