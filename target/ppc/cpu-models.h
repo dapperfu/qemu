@@ -124,11 +124,14 @@ enum {
      * e200 family (e200 fork only). PVR[0:15] is manufacturer, type and
      * version (e200z4RM Table 2-3, e200z760RM PVR table); PVR[16:31] comes
      * from SoC input pins and stays 0 until a board probe supplies it.
-     * The e200z4251n3 version field is not in any manual here, so its value
-     * is a placeholder (type e200z4, version 0); see plans/qemu-mpc5744p.md.
+     * The e200z4251n3 / e200z210n3 version fields are not in a standalone
+     * CRM here, so their values are placeholders; see
+     * plans/qemu-mpc5xxx-spc5.md.
      */
     CPU_POWERPC_e200z4251n3        = 0x81500000,
+    CPU_POWERPC_e200z4204n3        = 0x81540000,
     CPU_POWERPC_e200z446n3         = 0x81550000,
+    CPU_POWERPC_e200z210n3         = 0x81100000,
     CPU_POWERPC_e200z760n3         = 0x81630000,
     /* e300 family */
     /* e300 cores */

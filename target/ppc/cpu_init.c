@@ -2787,17 +2787,18 @@ POWERPC_FAMILY(G2LE)(ObjectClass *oc, const void *data)
 }
 
 /*
- * e200 family (e200 fork only, never upstream; see plans/qemu-mpc5744p.md).
+ * e200 family (e200 fork only, never upstream; see plans/qemu-mpc5xxx-spc5.md).
  *
- * Three cores:
  *  - e200z446n3: Book E and VLE, 16-entry TLB1 MMU, SPE 1.1, EFPU2
  *    (e200z4RM Rev. 0)
  *  - e200z760n3: Book E and VLE, 64-entry TLB1 MMU, SPE2, EFPU2
  *    (e200z760RM)
  *  - e200z4251n3: the MPC5744P core; VLE only, MPU, EFPU2 scalar, LSP,
  *    no timebase, fixed interrupt offsets (MPC5744PRM ch. 2, 7, 15)
- * VLE decoding, the MPU, EFPU2, SPE2 and LSP arrive in later milestones;
- * the insns_flags2 bits below record what each core has.
+ *  - e200z4204n3: MPC5748G application cores (MPC5748GRM ch. 58/62);
+ *    Book E + VLE, EFPU2 scalar (AN4802)
+ *  - e200z210n3: MPC5748G checker/IO core (MPC5748GRM ch. 58–59); VLE;
+ *    no standalone z2 CRM — fidelity limited to the device RM
  */
 
 /* Privileged read/write SPR with plain storage */
@@ -3210,6 +3211,130 @@ POWERPC_FAMILY(e200z4251n3)(ObjectClass *oc, const void *data)
     pcc->bus_model = PPC_FLAGS_INPUT_BookE;
     pcc->bfd_mach = bfd_mach_ppc_860;
     pcc->flags = POWERPC_FLAG_CE | POWERPC_FLAG_DE | POWERPC_FLAG_PMM |
+                 POWERPC_FLAG_BUS_CLK | POWERPC_FLAG_E200;
+}
+
+/*
+ * MPC5748G Core 0/1: e200z4204n3 (MPC5748GRM Rev 7.1 ch. 58, 62).
+ * Dual-issue z4 with Book E + VLE and EFPU2 scalar (AN4802). Closest
+ * existing model is e200z446n3; TLB1 size follows the z4 CRM default
+ * until a board probe supplies the device value.
+ */
+static void init_proc_e200z4204n3(CPUPPCState *env)
+{
+    init_proc_e200_mmu(env, 16, 0x00000000, 0x08580804);
+}
+
+POWERPC_FAMILY(e200z4204n3)(ObjectClass *oc, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(oc);
+    PowerPCCPUClass *pcc = POWERPC_CPU_CLASS(oc);
+
+    dc->desc = "e200z4204n3 core";
+    pcc->init_proc = init_proc_e200z4204n3;
+    pcc->check_pow = check_pow_hid0;
+    pcc->check_attn = check_attn_none;
+    pcc->insns_flags = PPC_INSNS_BASE | PPC_ISEL | PPC_WAIT |
+                       PPC_SPE_SINGLE |
+                       PPC_WRTEE | PPC_RFDI | PPC_RFMCI |
+                       PPC_CACHE | PPC_CACHE_LOCK | PPC_CACHE_ICBI |
+                       PPC_CACHE_DCBZ |
+                       PPC_MEM_TLBSYNC | PPC_TLBIVAX | PPC_MEM_SYNC |
+                       PPC_MEM_EIEIO;
+    pcc->insns_flags2 = PPC2_BOOKE206 | PPC2_ATOMIC_ISA206 |
+                        PPC2_VLE | PPC2_EFPU2;
+    pcc->msr_mask = (1ull << MSR_UCLE) |
+                    (1ull << MSR_POW) |
+                    (1ull << MSR_CE) |
+                    (1ull << MSR_EE) |
+                    (1ull << MSR_PR) |
+                    (1ull << MSR_FP) |
+                    (1ull << MSR_ME) |
+                    (1ull << MSR_FE0) |
+                    (1ull << MSR_DE) |
+                    (1ull << MSR_FE1) |
+                    (1ull << MSR_IR) |
+                    (1ull << MSR_DR) |
+                    (1ull << MSR_RI);
+    pcc->mmu_model = POWERPC_MMU_BOOKE206;
+    pcc->excp_model = POWERPC_EXCP_BOOKE;
+    pcc->bus_model = PPC_FLAGS_INPUT_BookE;
+    pcc->bfd_mach = bfd_mach_ppc_860;
+    pcc->flags = POWERPC_FLAG_CE | POWERPC_FLAG_DE |
+                 POWERPC_FLAG_BUS_CLK | POWERPC_FLAG_E200;
+}
+
+/*
+ * MPC5748G Core 2: e200z210n3 (MPC5748GRM Rev 7.1 ch. 58–59).
+ * Single-issue VLE core. No standalone e200z2 CRM is in reference/;
+ * model as VLE-only with untranslated memory until the CRM or a fuller
+ * device chapter extract is available (missing-doc register).
+ */
+static void init_proc_e200z210n3(CPUPPCState *env)
+{
+    spr_register(env, SPR_BOOKE_CSRR0, "CSRR0",
+                 SPR_NOACCESS, SPR_NOACCESS,
+                 &spr_read_generic, &spr_write_generic,
+                 0x00000000);
+    spr_register(env, SPR_BOOKE_CSRR1, "CSRR1",
+                 SPR_NOACCESS, SPR_NOACCESS,
+                 &spr_read_generic, &spr_write_generic,
+                 0x00000000);
+    register_e200_rw(env, SPR_BOOKE_DEAR, "DEAR");
+    register_e200_rw(env, SPR_BOOKE_ESR, "ESR");
+    spr_register(env, SPR_BOOKE_IVPR, "IVPR",
+                 SPR_NOACCESS, SPR_NOACCESS,
+                 &spr_read_generic, &spr_write_excp_prefix,
+                 0x00000000);
+    spr_register(env, SPR_BOOKE_PID, "PID0",
+                 SPR_NOACCESS, SPR_NOACCESS,
+                 &spr_read_generic, &spr_write_booke_pid,
+                 0x00000000);
+    spr_register(env, SPR_USPRG0, "USPRG0",
+                 &spr_read_generic, &spr_write_generic,
+                 &spr_read_generic, &spr_write_generic,
+                 0x00000000);
+    spr_register(env, SPR_BOOKE_DBSR, "DBSR",
+                 SPR_NOACCESS, SPR_NOACCESS,
+                 &spr_read_generic, &spr_write_clear,
+                 0x10000000);
+    register_e200_rw(env, SPR_BOOKE_DBCR0, "DBCR0");
+    register_e200_common_sprs(env, 0x00000000, 0x00000000);
+    register_e200_uro(env, SPR_TIR, "TIR", 0x00000002);
+    env->dcache_line_size = 32;
+    env->icache_line_size = 32;
+    init_excp_e200_fixed(env);
+    ppce500_irq_init(env_archcpu(env));
+}
+
+POWERPC_FAMILY(e200z210n3)(ObjectClass *oc, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(oc);
+    PowerPCCPUClass *pcc = POWERPC_CPU_CLASS(oc);
+
+    dc->desc = "e200z210n3 core";
+    pcc->init_proc = init_proc_e200z210n3;
+    pcc->check_pow = check_pow_hid0;
+    pcc->check_attn = check_attn_none;
+    pcc->insns_flags = PPC_INSNS_BASE | PPC_ISEL | PPC_WAIT |
+                       PPC_WRTEE | PPC_RFDI | PPC_RFMCI |
+                       PPC_CACHE | PPC_CACHE_ICBI | PPC_MEM_SYNC |
+                       PPC_MEM_EIEIO;
+    pcc->insns_flags2 = PPC2_ATOMIC_ISA206 | PPC2_VLE | PPC2_VLE_ONLY;
+    pcc->msr_mask = (1ull << MSR_POW) |
+                    (1ull << MSR_CE) |
+                    (1ull << MSR_EE) |
+                    (1ull << MSR_PR) |
+                    (1ull << MSR_ME) |
+                    (1ull << MSR_DE) |
+                    (1ull << MSR_IR) |
+                    (1ull << MSR_DR) |
+                    (1ull << MSR_RI);
+    pcc->mmu_model = POWERPC_MMU_REAL;
+    pcc->excp_model = POWERPC_EXCP_BOOKE;
+    pcc->bus_model = PPC_FLAGS_INPUT_BookE;
+    pcc->bfd_mach = bfd_mach_ppc_860;
+    pcc->flags = POWERPC_FLAG_CE | POWERPC_FLAG_DE |
                  POWERPC_FLAG_BUS_CLK | POWERPC_FLAG_E200;
 }
 

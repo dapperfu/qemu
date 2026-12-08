@@ -247,8 +247,12 @@
     /* e200 family (e200 fork only)                                          */
     POWERPC_DEF_SVR("e200z4251n3", "PowerPC e200z4251n3 core (MPC5744P)",
                     CPU_POWERPC_e200z4251n3,  POWERPC_SVR_E200,  e200z4251n3)
+    POWERPC_DEF_SVR("e200z4204n3", "PowerPC e200z4204n3 core (MPC5748G)",
+                    CPU_POWERPC_e200z4204n3,  POWERPC_SVR_E200,  e200z4204n3)
     POWERPC_DEF_SVR("e200z446n3", "PowerPC e200z446n3 core",
                     CPU_POWERPC_e200z446n3,   POWERPC_SVR_E200,  e200z446n3)
+    POWERPC_DEF_SVR("e200z210n3", "PowerPC e200z210n3 core (MPC5748G)",
+                    CPU_POWERPC_e200z210n3,   POWERPC_SVR_E200,  e200z210n3)
     POWERPC_DEF_SVR("e200z760n3", "PowerPC e200z760n3 core (MPC5674F)",
                     CPU_POWERPC_e200z760n3,   POWERPC_SVR_E200,  e200z760n3)
     /* e300 family                                                           */
