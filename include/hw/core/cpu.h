@@ -277,6 +277,14 @@ struct CPUTLBEntryFull {
             uint8_t shareability;
             bool guarded;
         } arm;
+        /*
+         * e200 fork: MAS2[VLE] of the executable mapping (Book E MMU cores
+         * with per-page VLE). Used by the translator to choose VLE vs
+         * fixed-length decode (plans/qemu-mpc5xxx-spc5.md Phase 1).
+         */
+        struct {
+            bool vle;
+        } ppc;
     } extra;
 };
 

@@ -35,6 +35,11 @@
 #include "qemu/atomic128.h"
 #include "spr_common.h"
 #include "power8-pmu.h"
+#if !defined(CONFIG_USER_ONLY)
+#include "accel/tcg/probe.h"
+#include "exec/cputlb.h"
+#include "exec/tlb-flags.h"
+#endif
 
 #include "qemu/qemu-print.h"
 #include "qapi/error.h"
@@ -5039,6 +5044,25 @@ static void ppc_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     ctx->fpu_enabled = (hflags >> HFLAGS_FP) & 1;
     ctx->spe_enabled = (hflags >> HFLAGS_SPE) & 1;
     ctx->vle = (hflags >> HFLAGS_VLE) & 1;
+#if !defined(CONFIG_USER_ONLY)
+    /*
+     * e200 fork: per-page VLE on Book E MMU cores (MAS2[VLE]). VLE-only
+     * cores already set HFLAGS_VLE. Probe the fetch page once per TB;
+     * TBs end at page boundaries so a mode change cannot straddle a TB.
+     */
+    if (!ctx->vle && (env->insns_flags2 & PPC2_VLE) &&
+        !(env->insns_flags2 & PPC2_VLE_ONLY)) {
+        CPUTLBEntryFull *full;
+        void *host;
+        int flags = probe_access_full(env, ctx->base.pc_first, 0,
+                                      MMU_INST_FETCH, ctx->mem_idx,
+                                      true, &host, &full, 0);
+
+        if (!(flags & TLB_INVALID_MASK) && full) {
+            ctx->vle = full->extra.ppc.vle;
+        }
+    }
+#endif
     ctx->altivec_enabled = (hflags >> HFLAGS_VR) & 1;
     ctx->vsx_enabled = (hflags >> HFLAGS_VSX) & 1;
     ctx->tm_enabled = (hflags >> HFLAGS_TM) & 1;

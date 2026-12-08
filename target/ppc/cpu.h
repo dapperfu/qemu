@@ -1346,6 +1346,12 @@ struct CPUArchState {
     int tlb_per_way; /* Speed-up helper: used to avoid divisions at run time */
     int nb_ways;     /* Number of ways in the TLB set */
     int last_way;    /* Last used way used to allocate TLB in a LRU way */
+    /*
+     * e200 fork: MAS2[VLE] of the last successful Book E 2.06 instruction
+     * translation. Copied into CPUTLBEntryFull.extra.ppc.vle on tlb fill
+     * (plans/qemu-mpc5xxx-spc5.md Phase 1).
+     */
+    bool booke_tlb_vle;
     int nb_pids;     /* Number of available PID registers */
     int tlb_type;    /* Type of TLB we're dealing with */
     ppc_tlb_t tlb;   /* TLB is optional. Allocate them only if needed */

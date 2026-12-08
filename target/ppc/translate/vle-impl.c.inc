@@ -13,9 +13,11 @@
  * halfword are 1, 3, 5 or 7, and 16 bits long otherwise. Primary opcodes 4
  * and 31 keep their Book E encodings and go to the Book E decoders.
  *
- * Not done yet (plans/qemu-mpc5744p.md, Q3): the allow-list for opcode 31,
- * ESR[VLEMI], per-page VLE mode on the MMU cores, se_dnh/e_dnh, and the
- * disassembler.
+ * Status (plans/qemu-mpc5xxx-spc5.md Phase 1): ESR[VLEMI] is set in the
+ * Book E exception path; per-page VLE uses MAS2[VLE] via the softmmu;
+ * se_illegal / se_dnh / e_dnh are decoded below. Opcode 31 still falls
+ * through to Book E for shared encodings (allow-list tightening remains).
+ * Disassembler not done.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -516,7 +518,13 @@ static bool decode_vle16(DisasContext *ctx, uint32_t insn)
                 case 0xb: /* se_rfmci */
                     return vle_rfi(ctx, gen_helper_rfmci);
 #endif
-                default:  /* se_illegal, se_dnh, reserved */
+                case 0x0: /* se_illegal (VLEPEM; e200z4RM) */
+                    gen_inval_exception(ctx, POWERPC_EXCP_INVAL_INVAL);
+                    return true;
+                case 0xf: /* se_dnh (e200z4RM 3.11): no EDBCR[DNH_EN] model */
+                    gen_inval_exception(ctx, POWERPC_EXCP_INVAL_INVAL);
+                    return true;
+                default:  /* reserved */
                     return false;
                 }
             case 0x2: /* se_not */
@@ -906,6 +914,9 @@ static bool decode_vle32_op31(DisasContext *ctx, uint32_t insn, bool *handled)
         return vle_crlogic(ctx, insn, xo);
     case 36: /* e_sc */
         gen_exception_err(ctx, POWERPC_EXCP_SYSCALL, 0);
+        return true;
+    case 97: /* e_dnh (e200z4RM 3.11): illegal without EDBCR[DNH_EN] */
+        gen_inval_exception(ctx, POWERPC_EXCP_INVAL_INVAL);
         return true;
     case 56: /* e_slwi ra, rs, sh */
         tcg_gen_shli_tl(cpu_gpr[ra], cpu_gpr[rs], rb);

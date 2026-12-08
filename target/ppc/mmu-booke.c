@@ -388,6 +388,10 @@ found_tlb:
     }
     if (check_prot_access_type(*prot, access_type)) {
         qemu_log_mask(CPU_LOG_MMU, "%s: good TLB!\n", __func__);
+        /* e200 fork: remember MAS2[VLE] for the softmmu entry */
+        if (access_type == MMU_INST_FETCH) {
+            env->booke_tlb_vle = !!(tlb->mas2 & MAS2_VLE);
+        }
         return 0;
     }
 

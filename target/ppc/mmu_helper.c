@@ -1093,6 +1093,15 @@ void HELPER(booke206_tlbwe)(CPUPPCState *env)
         flush_page(env, tlb);
     }
 
+    /*
+     * e200 fork: changing MAS2[VLE] on an executable mapping can leave
+     * translated TBs in the wrong encoding mode. Flush when the guest
+     * can write VLE-capable entries (PPC2_VLE without VLE_ONLY).
+     */
+    if ((env->insns_flags2 & (PPC2_VLE | PPC2_VLE_ONLY)) == PPC2_VLE) {
+        tlb_flush(env_cpu(env));
+    }
+
     tlb->mas7_3 = ((uint64_t)env->spr[SPR_BOOKE_MAS7] << 32) |
         env->spr[SPR_BOOKE_MAS3];
     tlb->mas1 = env->spr[SPR_BOOKE_MAS1];
@@ -1363,9 +1372,11 @@ bool ppc_cpu_tlb_fill(CPUState *cs, vaddr eaddr, int size,
                       bool probe, uintptr_t retaddr)
 {
     PowerPCCPU *cpu = POWERPC_CPU(cs);
+    CPUPPCState *env = &cpu->env;
     hwaddr raddr;
     int page_size, prot;
 
+    env->booke_tlb_vle = false;
     if (ppc_xlate(cpu, eaddr, access_type, &raddr,
                   &page_size, &prot, mmu_idx, !probe)) {
         if (page_size < TARGET_PAGE_BITS &&
@@ -1379,8 +1390,23 @@ bool ppc_cpu_tlb_fill(CPUState *cs, vaddr eaddr, int size,
                           "its 4 KB page; the access goes to the wrong "
                           "address\n", 1 << page_size, eaddr, raddr);
         }
-        tlb_set_page(cs, eaddr & TARGET_PAGE_MASK, raddr & TARGET_PAGE_MASK,
-                     prot, mmu_idx, 1UL << page_size);
+        if ((env->insns_flags2 & PPC2_VLE) &&
+            !(env->insns_flags2 & PPC2_VLE_ONLY) &&
+            access_type == MMU_INST_FETCH) {
+            CPUTLBEntryFull full = {
+                .phys_addr = raddr & TARGET_PAGE_MASK,
+                .attrs = MEMTXATTRS_UNSPECIFIED,
+                .prot = prot,
+                .lg_page_size = page_size < TARGET_PAGE_BITS ?
+                                page_size : TARGET_PAGE_BITS,
+                .extra.ppc.vle = env->booke_tlb_vle,
+            };
+
+            tlb_set_page_full(cs, mmu_idx, eaddr & TARGET_PAGE_MASK, &full);
+        } else {
+            tlb_set_page(cs, eaddr & TARGET_PAGE_MASK, raddr & TARGET_PAGE_MASK,
+                         prot, mmu_idx, 1UL << page_size);
+        }
         return true;
     }
     if (probe) {
