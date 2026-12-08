@@ -177,6 +177,7 @@ config DEVKIT_MPC5744P
     select LED
     select E200_SIL
     select E200_BOARD
+    select E200_LAB
     imply SSI_M25P80
 
 config E500
