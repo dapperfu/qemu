@@ -1,0 +1,277 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# DEVKIT-MPC5744P board netlist, as plans/tools/devkit_nets.py reads it.
+# Source: schematic SCH-29333 (PDF SPF-29333) Rev. E1, 23 May 2019,
+# reference/DEVKIT-MPC5744P_RevE1_Schematic_SCH-29333.pdf; "sheet" is
+# its sheet number. Rev. B has no schematic here: it is unresolved.
+# Columns: revs record name net pad part pin attrs sheet note
+#   rail    a supply net: mv=<millivolts>
+#   pad     the MCU pad <pad> is on board net <net> (144 LQFP). A net
+#           named after a pad (PA3) is that pad's net without a row
+#   mcupin  a dedicated MCU pin, not a SIUL2 port, on <net>
+#   conn    connector pin <part>-<pin> carries <net>; role=signal,
+#           power, gnd or nc
+#   led     <part> pin <pin> on <net>: active=low|high, supply=<rail>,
+#           r=<series ohms>, color=<colour or unknown>
+#   button  <part> to <supply> while pressed, on <net>, pull=down|up
+#           through pull_r=<ohms>
+#   pot     <part> wiper on <net> between hi=<rail> and lo=<rail>
+#   jumper  <part>: positions=<p1>|<p2>|..., default=<p>; "open" is no
+#           shunt, "pin1" a shunt parked on pin 1 only
+#   link    <net> to=<net> through <part>: kind=ltrans|jumper|resistor,
+#           conducts while jumper=<J> is in position on=<p>
+#   xcvr    transceiver <part>, MCU-side pin <pin> on <net>: bus=can|lin|
+#           flexray, needs=<rail that powers it>
+#   uart    a UART bridge (OpenSDA) <part>, MCU-side pin <pin> on <net>
+#   device  another part on <net>: role=<what it does there>
+revs	record	name	net	pad	part	pin	attrs	sheet	note
+E1	rail	3V3_SR2	3V3_SR2	-	-	-	mv=3300	3	digital 3.3 V; J45 picks the SBC or USB regulator
+E1	rail	3V3_SR1	3V3_SR1	-	-	-	mv=3300	3	analog 3.3 V; J44 picks the source
+E1	rail	5V0_SR1	5V0_SR1	-	-	-	mv=5000	3	5 V for DEVKIT-COMM and FlexRay; J43 picks the source
+E1	rail	VDD_AREF	VDD_AREF	-	-	-	mv=3300	1	ADC reference, VDD_HV_ARE0/1 3.3 V (sheet 1 power nets)
+E1	rail	EXT_PWR	EXT_PWR	-	-	-	mv=12000	1	12 V barrel jack, into the SBC MC33FS6522LAE
+E1	rail	EXT_HV_PWR	EXT_HV_PWR	-	-	-	mv=12000	10	EXT_PWR to the headers through J39
+E1	rail	EXT_LV_PWR	EXT_LV_PWR	-	-	-	mv=0	10	3V3_SR2 or 5V0_SR1 through J31; nothing by default
+E1	rail	VSUP3	VSUP3	-	-	-	mv=12000	1	SBC supply input from EXT_PWR (sheet 1 SBC power nets)
+E1	rail	GND	GND	-	-	-	mv=0	1
+E1	jumper	J43	-	-	J43	-	positions=1-2|2-3,default=1-2	3	drawn 1-2 with pin 1 on 5V0_USB, pin 3 on SB_VAUX; the note says 1-2 is the SBC: source unresolved
+E1	jumper	J44	-	-	J44	-	positions=1-2|2-3,default=1-2	3	drawn 1-2 with pin 1 on 3V3_USB, pin 3 on SB_VCCA; the note says 1-2 is the SBC: source unresolved
+E1	jumper	J45	-	-	J45	-	positions=1-2|2-3,default=1-2	3	drawn 1-2 with pin 1 on 3V3_USB, pin 3 on SB_VCORE; the note says 1-2 is the SBC: source unresolved
+E1	jumper	J39	-	-	J39	-	positions=pin1|1-2,default=pin1	10	EXT_PWR to EXT_HV_PWR; "check external power before put on the shunt"
+E1	jumper	J31	-	-	J31	-	positions=pin1|1-2|2-3,default=pin1	10	EXT_LV_PWR from 3V3_SR2 (1-2) or 5V0_SR1 (2-3)
+E1	link	J39	EXT_PWR	-	J39	-	to=EXT_HV_PWR,kind=jumper,jumper=J39,on=1-2	10
+E1	link	J31a	3V3_SR2	-	J31	-	to=EXT_LV_PWR,kind=jumper,jumper=J31,on=1-2	10
+E1	link	J31b	5V0_SR1	-	J31	-	to=EXT_LV_PWR,kind=jumper,jumper=J31,on=2-3	10
+E1	pad	-	LED_RED	PC11	-	-	-	9
+E1	pad	-	LED_GREEN	PC12	-	-	-	9
+E1	pad	-	LED_BLUE	PC13	-	-	-	9
+E1	led	D7-red	LED_RED	-	D7	1	active=low,supply=3V3_SR2,r=270,color=red	9	common anode on 3V3_SR2 (pin 2), R68
+E1	led	D7-green	LED_GREEN	-	D7	4	active=low,supply=3V3_SR2,r=270,color=green	9	R69
+E1	led	D7-blue	LED_BLUE	-	D7	3	active=low,supply=3V3_SR2,r=270,color=blue	9	R70
+E1	pad	-	PB_SW1	PF12	-	-	-	9
+E1	pad	-	PB_SW2	PF13	-	-	-	9
+E1	button	SW1	PB_SW1	-	SW1	3	active=high,supply=3V3_SR2,pull=down,pull_r=10000	9	R66 to GND; silk SW1_PF12
+E1	button	SW2	PB_SW2	-	SW2	3	active=high,supply=3V3_SR2,pull=down,pull_r=10000	9	R67 to GND; silk SW1_PF13
+E1	pad	-	ADC1_AN6	PE12	-	-	-	9	through R65 (0 ohm)
+E1	pot	RV1	ADC1_AN6	-	RV1	2	hi=VDD_AREF,lo=GND,r=5000	9	C57 0.1 uF on the wiper; TP9 silk ADC_PB4
+E1	pad	-	TXD_USB_UART	PB2	-	-	-	8	LIN0TX (MSCR18 SSS 1)
+E1	pad	-	RXD_USB_UART	PB3	-	-	-	8	LIN0RX (IMCR165 SSS 1)
+E1	uart	OpenSDA-rx	TXD_USB_UART	-	U12	B2	dir=to_host	8	74LVC2T45 B2 to A2 (TXD_K20, MK20 pin 24), DIR to GND
+E1	uart	OpenSDA-tx	RXD_USB_UART	-	U14	B	dir=to_mcu	8	74LVCH1T45 A (RXD_K20, MK20 pin 25) to B, DIR from RXD_TXD_EN
+E1	pad	-	PB0	PB0	-	-	-	11	CAN0TX (MSCR16 SSS 1)
+E1	pad	-	PB1	PB1	-	-	-	11	CAN0RX (IMCR32 SSS 2)
+E1	jumper	J174	-	-	J174	-	positions=1-3+2-4|3-5+4-6|open,default=1-3+2-4	11	1 SBC_CAN_RXD, 2 SBC_CAN_TXD, 3 PB1, 4 PB0, 5 CB_PB1, 6 CB_PB0
+E1	link	J174a	PB0	-	J174	-	to=SBC_CAN_TXD,kind=jumper,jumper=J174,on=1-3+2-4	11
+E1	link	J174b	PB1	-	J174	-	to=SBC_CAN_RXD,kind=jumper,jumper=J174,on=1-3+2-4	11
+E1	link	J174c	PB0	-	J174	-	to=CB_PB0,kind=jumper,jumper=J174,on=3-5+4-6	11
+E1	link	J174d	PB1	-	J174	-	to=CB_PB1,kind=jumper,jumper=J174,on=3-5+4-6	11
+E1	xcvr	SBC-CAN-TXD	SBC_CAN_TXD	-	U_SBC	TXD	bus=can,needs=EXT_PWR,chip=MC33FS6522LAE	11	CANH/CANL on P111; SBC CAN mode set over SPI (FS65 data sheet not here)
+E1	xcvr	SBC-CAN-RXD	SBC_CAN_RXD	-	U_SBC	RXD	bus=can,needs=EXT_PWR,chip=MC33FS6522LAE	11
+E1	pad	-	PD9	PD9	-	-	-	11	LIN1TX (MSCR57 SSS 2)
+E1	pad	-	PD12	PD12	-	-	-	11	LIN1RX (IMCR166 SSS 2)
+E1	jumper	J175	-	-	J175	-	positions=1-3+2-4|3-5+4-6|open,default=1-3+2-4	11	1 SBC_LIN_RXL, 2 SBC_LIN_TXL, 3 PD12, 4 PD9, 5 CB_PD12, 6 CB_PD9
+E1	link	J175a	PD9	-	J175	-	to=SBC_LIN_TXL,kind=jumper,jumper=J175,on=1-3+2-4	11
+E1	link	J175b	PD12	-	J175	-	to=SBC_LIN_RXL,kind=jumper,jumper=J175,on=1-3+2-4	11
+E1	link	J175c	PD9	-	J175	-	to=CB_PD9,kind=jumper,jumper=J175,on=3-5+4-6	11
+E1	link	J175d	PD12	-	J175	-	to=CB_PD12,kind=jumper,jumper=J175,on=3-5+4-6	11
+E1	xcvr	SBC-LIN-TXL	SBC_LIN_TXL	-	U_SBC	TXL	bus=lin,needs=EXT_PWR,chip=MC33FS6522LAE	11	LIN on P110 pin 4, Vsup3 on pin 3
+E1	xcvr	SBC-LIN-RXL	SBC_LIN_RXL	-	U_SBC	RXL	bus=lin,needs=EXT_PWR,chip=MC33FS6522LAE	11
+E1	pad	-	PC4	PC4	-	-	-	11	DSPI0_CS0
+E1	pad	-	PC5	PC5	-	-	-	11	DSPI0_SCK; also U104 A2 to LT_PC5
+E1	pad	-	PC6	PC6	-	-	-	11	DSPI0_OUT; also U104 A3 to LT_PC6
+E1	pad	-	PC7	PC7	-	-	-	11	DSPI0_IN; also U104 A4 to LT_PC7
+E1	device	SBC-CS	PC4	-	U_SBC	NCS	role=sbc_spi,via=R285	11
+E1	device	SBC-CLK	PC5	-	U_SBC	SCLK	role=sbc_spi,via=R286	11
+E1	device	SBC-MOSI	PC6	-	U_SBC	MOSI	role=sbc_spi,via=R287	11
+E1	device	SBC-MISO	PC7	-	U_SBC	MISO	role=sbc_spi,via=R288	11
+E1	pad	-	PB14	PB14	-	-	-	11	ADC1_AN1; also J5-20
+E1	device	SBC-MUX_OUT	PB14	-	U_SBC	MUX_OUT	role=sbc_analog_out,via=R267	11
+E1	jumper	J171	-	-	J171	-	positions=1-2+3-4|open,default=1-2+3-4	11	SBC IO3/IO2 to FCCU_F1/FCCU_F0
+E1	mcupin	FCCU_F0	FCCU_F0	-	U_MCU	FCCU_F0	-	5	dedicated pin, no SIUL2 port (not in Table 4-7)
+E1	mcupin	FCCU_F1	FCCU_F1	-	U_MCU	FCCU_F1	-	5	dedicated pin, no SIUL2 port (not in Table 4-7)
+E1	mcupin	RESET_B	MCU_RSTx	-	U_MCU	RESET_B	-	6	dedicated pin; OpenSDA U13 and U25 also on this net
+E1	link	J171a	FCCU_F1	-	J171	-	to=SBC_IO3,kind=jumper,jumper=J171,on=1-2+3-4	11
+E1	link	J171b	FCCU_F0	-	J171	-	to=SBC_IO2,kind=jumper,jumper=J171,on=1-2+3-4	11
+E1	device	SBC-IO3	SBC_IO3	-	U_SBC	IO3	role=sbc_fccu_monitor	11
+E1	device	SBC-IO2	SBC_IO2	-	U_SBC	IO2	role=sbc_fccu_monitor	11
+E1	pad	-	PD0	PD0	-	-	-	7	FR_A_TX
+E1	pad	-	PD1	PD1	-	-	-	7	FR_A_RX
+E1	pad	-	PC15	PC15	-	-	-	7	FR_A_TX_EN
+E1	pad	-	PD3	PD3	-	-	-	7	FR_B_TX
+E1	pad	-	PD2	PD2	-	-	-	7	FR_B_RX
+E1	pad	-	PD4	PD4	-	-	-	7	FR_B_TX_EN
+E1	jumper	J176	-	-	J176	-	positions=5-7+6-8|1-3+2-4|open,default=5-7+6-8	7	2 CB_PD0, 4 PD0, 6 PD0, 8 FA_PD0; 1 CB_PD1, 3 PD1, 5 PD1, 7 FA_PD1
+E1	jumper	J180	-	-	J180	-	positions=5-7+6-8|1-3+2-4|open,default=5-7+6-8	7	2 CB_PC15, 4/6 PC15, 8 FA_PC15; 1 CB_PD4, 3/5 PD4, 7 FB_PD4
+E1	jumper	J178	-	-	J178	-	positions=5-7+6-8|1-3+2-4|open,default=5-7+6-8	7	2 CB_PD3, 4/6 PD3, 8 FB_PD3; 1 CB_PD2, 3/5 PD2, 7 FB_PD2
+E1	link	J176a	PD0	-	J176	-	to=FA_PD0,kind=jumper,jumper=J176,on=5-7+6-8	7
+E1	link	J176b	PD1	-	J176	-	to=FA_PD1,kind=jumper,jumper=J176,on=5-7+6-8	7
+E1	link	J176c	PD0	-	J176	-	to=CB_PD0,kind=jumper,jumper=J176,on=1-3+2-4	7
+E1	link	J176d	PD1	-	J176	-	to=CB_PD1,kind=jumper,jumper=J176,on=1-3+2-4	7
+E1	link	J180a	PC15	-	J180	-	to=FA_PC15,kind=jumper,jumper=J180,on=5-7+6-8	7
+E1	link	J180b	PD4	-	J180	-	to=FB_PD4,kind=jumper,jumper=J180,on=5-7+6-8	7
+E1	link	J180c	PC15	-	J180	-	to=CB_PC15,kind=jumper,jumper=J180,on=1-3+2-4	7
+E1	link	J180d	PD4	-	J180	-	to=CB_PD4,kind=jumper,jumper=J180,on=1-3+2-4	7
+E1	link	J178a	PD3	-	J178	-	to=FB_PD3,kind=jumper,jumper=J178,on=5-7+6-8	7
+E1	link	J178b	PD2	-	J178	-	to=FB_PD2,kind=jumper,jumper=J178,on=5-7+6-8	7
+E1	link	J178c	PD3	-	J178	-	to=CB_PD3,kind=jumper,jumper=J178,on=1-3+2-4	7
+E1	link	J178d	PD2	-	J178	-	to=CB_PD2,kind=jumper,jumper=J178,on=1-3+2-4	7
+E1	xcvr	FRA-TXD	FA_PD0	-	U_FRA	TXD	bus=flexray,needs=5V0_SR1,chip=TJA1081B	7	FlexRay A on P4
+E1	xcvr	FRA-RXD	FA_PD1	-	U_FRA	RXD	bus=flexray,needs=5V0_SR1,chip=TJA1081B	7
+E1	xcvr	FRA-TXEN	FA_PC15	-	U_FRA	TXEN	bus=flexray,needs=5V0_SR1,chip=TJA1081B	7
+E1	xcvr	FRB-TXD	FB_PD3	-	U_FRB	TXD	bus=flexray,needs=5V0_SR1,chip=TJA1081B	7	FlexRay B on P102
+E1	xcvr	FRB-RXD	FB_PD2	-	U_FRB	RXD	bus=flexray,needs=5V0_SR1,chip=TJA1081B	7
+E1	xcvr	FRB-TXEN	FB_PD4	-	U_FRB	TXEN	bus=flexray,needs=5V0_SR1,chip=TJA1081B	7
+E1	jumper	J20	-	-	J20	-	positions=1-2|2-3,default=1-2	9	U103 VCCB: 3V3_SR2 (1-2) or 5V0_SR1 (2-3)
+E1	jumper	J21	-	-	J21	-	positions=open|fitted,default=open	9	U103 OE: a shunt turns the translator off
+E1	jumper	J22	-	-	J22	-	positions=1-2|2-3,default=1-2	9	U104 VCCB
+E1	jumper	J23	-	-	J23	-	positions=open|fitted,default=open	9	U104 OE
+E1	jumper	J24	-	-	J24	-	positions=1-2|2-3,default=1-2	9	U19 VCCB
+E1	jumper	J25	-	-	J25	-	positions=open|fitted,default=open	9	U19 OE
+E1	jumper	J179	-	-	J179	-	positions=1-2|2-3,default=1-2	9	U105 VCCB
+E1	jumper	J27	-	-	J27	-	positions=open|fitted,default=open	9	U105 OE
+E1	jumper	J28	-	-	J28	-	positions=1-2|2-3,default=1-2	9	U22 VCCB
+E1	jumper	J29	-	-	J29	-	positions=open|fitted,default=open	9	U22 OE
+E1	pad	-	PA13	PA13	-	-	-	9
+E1	pad	-	PG8	PG8	-	-	-	9
+E1	pad	-	PE15	PE15	-	-	-	9
+E1	pad	-	PF0	PF0	-	-	-	9
+E1	pad	-	PD14	PD14	-	-	-	9
+E1	pad	-	PG7	PG7	-	-	-	9
+E1	pad	-	PG3	PG3	-	-	-	9
+E1	pad	-	PG4	PG4	-	-	-	9
+E1	pad	-	PD11	PD11	-	-	-	9
+E1	pad	-	PD10	PD10	-	-	-	9
+E1	pad	-	PA10	PA10	-	-	-	9
+E1	pad	-	PA11	PA11	-	-	-	9
+E1	link	U103.1	PA13	-	U103	A1	to=LT_PA13,kind=ltrans,jumper=J21,on=open,chip=NTB0102DP,vccb=J20	9
+E1	link	U103.2	PG8	-	U103	A2	to=LT_PG8,kind=ltrans,jumper=J21,on=open,chip=NTB0102DP,vccb=J20	9
+E1	link	U104.1	PE15	-	U104	A1	to=LT_PE15,kind=ltrans,jumper=J23,on=open,chip=NTB0104BQ,vccb=J22	9
+E1	link	U104.2	PC5	-	U104	A2	to=LT_PC5,kind=ltrans,jumper=J23,on=open,chip=NTB0104BQ,vccb=J22	9
+E1	link	U104.3	PC6	-	U104	A3	to=LT_PC6,kind=ltrans,jumper=J23,on=open,chip=NTB0104BQ,vccb=J22	9
+E1	link	U104.4	PC7	-	U104	A4	to=LT_PC7,kind=ltrans,jumper=J23,on=open,chip=NTB0104BQ,vccb=J22	9
+E1	link	U19.1	PF0	-	U19	A1	to=LT_PF0,kind=ltrans,jumper=J25,on=open,chip=NTB0104BQ,vccb=J24	9
+E1	link	U19.2	PD14	-	U19	A2	to=LT_PD14,kind=ltrans,jumper=J25,on=open,chip=NTB0104BQ,vccb=J24	9
+E1	link	U19.3	CB_PD2	-	U19	A3	to=LT_PD2,kind=ltrans,jumper=J25,on=open,chip=NTB0104BQ,vccb=J24	9	CB_PD2 reaches PD2 only through J178 1-3
+E1	link	U19.4	PG7	-	U19	A4	to=LT_PG7,kind=ltrans,jumper=J25,on=open,chip=NTB0104BQ,vccb=J24	9
+E1	link	U105.1	PG3	-	U105	A1	to=LT_PG3,kind=ltrans,jumper=J27,on=open,chip=NTB0104BQ,vccb=J179	9
+E1	link	U105.2	PG4	-	U105	A2	to=LT_PG4,kind=ltrans,jumper=J27,on=open,chip=NTB0104BQ,vccb=J179	9
+E1	link	U105.3	PD11	-	U105	A3	to=LT_PD11,kind=ltrans,jumper=J27,on=open,chip=NTB0104BQ,vccb=J179	9
+E1	link	U105.4	PD10	-	U105	A4	to=LT_PD10,kind=ltrans,jumper=J27,on=open,chip=NTB0104BQ,vccb=J179	9
+E1	link	U22.1	PA10	-	U22	A1	to=LT_PA10,kind=ltrans,jumper=J29,on=open,chip=NTB0102DP,vccb=J28	9
+E1	link	U22.2	PA11	-	U22	A2	to=LT_PA11,kind=ltrans,jumper=J29,on=open,chip=NTB0102DP,vccb=J28	9
+E1	link	U25	MCU_RSTx	-	U25	A	to=LT_MCU-RSTx,kind=ltrans,dir=a2b,chip=74LVCH1T45	9	LT_MCU-RSTx low while MCU_RSTx is low, high impedance otherwise
+E1	conn	J1-1	LT_PA11	-	J1	1	role=signal	10
+E1	conn	J1-2	PA3	-	J1	2	role=signal	10	boot pin ABS2, read at reset
+E1	conn	J1-3	LT_PA10	-	J1	3	role=signal	10
+E1	conn	J1-4	PA4	-	J1	4	role=signal	10	boot pin FAB, read at reset
+E1	conn	J1-5	LT_PD10	-	J1	5	role=signal	10
+E1	conn	J1-6	PA5	-	J1	6	role=signal	10
+E1	conn	J1-7	LT_PD11	-	J1	7	role=signal	10
+E1	conn	J1-8	PA6	-	J1	8	role=signal	10
+E1	conn	J1-9	LT_PF0	-	J1	9	role=signal	10
+E1	conn	J1-10	PA7	-	J1	10	role=signal	10
+E1	conn	J1-11	LT_PD14	-	J1	11	role=signal	10
+E1	conn	J1-12	PA8	-	J1	12	role=signal	10
+E1	conn	J1-13	LT_PG3	-	J1	13	role=signal	10
+E1	conn	J1-14	PE7	-	J1	14	role=signal	10
+E1	conn	J1-15	LT_PG4	-	J1	15	role=signal	10
+E1	conn	J1-16	PB6	-	J1	16	role=signal	10
+E1	conn	J2-1	LT_PD2	-	J2	1	role=signal	10
+E1	conn	J2-2	PC10	-	J2	2	role=signal	10
+E1	conn	J2-3	LT_PG7	-	J2	3	role=signal	10
+E1	conn	J2-4	PC14	-	J2	4	role=signal	10
+E1	conn	J2-5	LT_PE15	-	J2	5	role=signal	10
+E1	conn	J2-6	PE11	-	J2	6	role=signal	10
+E1	conn	J2-7	LT_PC6	-	J2	7	role=signal	10
+E1	conn	J2-8	CB_PD3	-	J2	8	role=signal	10
+E1	conn	J2-9	LT_PC7	-	J2	9	role=signal	10
+E1	conn	J2-10	CB_PD4	-	J2	10	role=signal	10
+E1	conn	J2-11	LT_PC5	-	J2	11	role=signal	10
+E1	conn	J2-12	CB_PD1	-	J2	12	role=signal	10
+E1	conn	J2-13	GND	-	J2	13	role=gnd	10
+E1	conn	J2-14	CB_PC15	-	J2	14	role=signal	10
+E1	conn	J2-15	EXT_AR_PWR	-	J2	15	role=nc	10	external ADC reference in; R81 to VDD_AREF not fitted
+E1	conn	J2-16	-	-	J2	16	role=nc	10
+E1	conn	J2-17	LT_PG8	-	J2	17	role=signal	10
+E1	conn	J2-18	-	-	J2	18	role=nc	10
+E1	conn	J2-19	LT_PA13	-	J2	19	role=signal	10
+E1	conn	J2-20	-	-	J2	20	role=nc	10
+E1	conn	J3-1	EXT_HV_PWR	-	J3	1	role=power	10
+E1	conn	J3-2	CB_PD12	-	J3	2	role=signal	10
+E1	conn	J3-3	EXT_LV_PWR	-	J3	3	role=power	10
+E1	conn	J3-4	CB_PD9	-	J3	4	role=signal	10
+E1	conn	J3-5	LT_MCU-RSTx	-	J3	5	role=signal	10
+E1	conn	J3-6	PJ8	-	J3	6	role=signal	10
+E1	conn	J3-7	3V3_SR2	-	J3	7	role=power	10
+E1	conn	J3-8	PE13	-	J3	8	role=signal	10
+E1	conn	J3-9	5V0_SR1	-	J3	9	role=power	10
+E1	conn	J3-10	PE14	-	J3	10	role=signal	10
+E1	conn	J3-11	GND	-	J3	11	role=gnd	10
+E1	conn	J3-12	PE10	-	J3	12	role=signal	10
+E1	conn	J3-13	GND	-	J3	13	role=gnd	10
+E1	conn	J3-14	PF14	-	J3	14	role=signal	10
+E1	conn	J3-15	EXT_HV_PWR	-	J3	15	role=power	10
+E1	conn	J3-16	PF15	-	J3	16	role=signal	10
+E1	conn	J4-1	PB8	-	J4	1	role=signal	10
+E1	conn	J4-2	PE0	-	J4	2	role=signal	10
+E1	conn	J4-3	PB12	-	J4	3	role=signal	10
+E1	conn	J4-4	PE6	-	J4	4	role=signal	10
+E1	conn	J4-5	PB9	-	J4	5	role=signal	10
+E1	conn	J4-6	PG2	-	J4	6	role=signal	10
+E1	conn	J4-7	PB10	-	J4	7	role=signal	10
+E1	conn	J4-8	PE2	-	J4	8	role=signal	10
+E1	conn	J4-9	PB11	-	J4	9	role=signal	10
+E1	conn	J4-10	PE9	-	J4	10	role=signal	10
+E1	conn	J4-11	PB7	-	J4	11	role=signal	10
+E1	conn	J4-12	PG5	-	J4	12	role=signal	10
+E1	conn	J4-13	PB13	-	J4	13	role=signal	10
+E1	conn	J4-14	PG6	-	J4	14	role=signal	10
+E1	conn	J4-15	PB15	-	J4	15	role=signal	10
+E1	conn	J4-16	PJ9	-	J4	16	role=signal	10
+E1	conn	J5-1	PA0	-	J5	1	role=signal	10
+E1	conn	J5-2	PD5	-	J5	2	role=signal	10
+E1	conn	J5-3	PA1	-	J5	3	role=signal	10
+E1	conn	J5-4	PD6	-	J5	4	role=signal	10
+E1	conn	J5-5	PA2	-	J5	5	role=signal	10	boot pin ABS0, read at reset
+E1	conn	J5-6	PD7	-	J5	6	role=signal	10
+E1	conn	J5-7	PC0	-	J5	7	role=signal	10
+E1	conn	J5-8	PD8	-	J5	8	role=signal	10
+E1	conn	J5-9	PF3	-	J5	9	role=signal	10
+E1	conn	J5-10	3V3_SR2	-	J5	10	role=power	10
+E1	conn	J5-11	PG11	-	J5	11	role=signal	10
+E1	conn	J5-12	GND	-	J5	12	role=gnd	10
+E1	conn	J5-13	PA15	-	J5	13	role=signal	10
+E1	conn	J5-14	PC1	-	J5	14	role=signal	10
+E1	conn	J5-15	PA14	-	J5	15	role=signal	10
+E1	conn	J5-16	PE4	-	J5	16	role=signal	10
+E1	conn	J5-17	PE5	-	J5	17	role=signal	10
+E1	conn	J5-18	PC2	-	J5	18	role=signal	10
+E1	conn	J5-19	PG10	-	J5	19	role=signal	10
+E1	conn	J5-20	PB14	-	J5	20	role=signal	10
+E1	conn	J6-1	PF4	-	J6	1	role=signal	10
+E1	conn	J6-2	PF5	-	J6	2	role=signal	10
+E1	conn	J6-3	PF6	-	J6	3	role=signal	10
+E1	conn	J6-4	PF7	-	J6	4	role=signal	10
+E1	conn	J6-5	PF8	-	J6	5	role=signal	10	pull-up R73 not fitted
+E1	conn	J6-6	-	-	J6	6	role=nc	10
+E1	conn	J6-7	PF9	-	J6	7	role=signal	10	pull-up R74 not fitted
+E1	conn	J6-8	-	-	J6	8	role=nc	10
+E1	conn	J6-9	CB_PD0	-	J6	9	role=signal	10
+E1	conn	J6-10	3V3_SR2	-	J6	10	role=power	10
+E1	conn	J6-11	PG9	-	J6	11	role=signal	10
+E1	conn	J6-12	GND	-	J6	12	role=gnd	10
+E1	conn	J6-13	CB_PB1	-	J6	13	role=signal	10
+E1	conn	J6-14	-	-	J6	14	role=nc	10
+E1	conn	J6-15	CB_PB0	-	J6	15	role=signal	10
+E1	conn	J6-16	-	-	J6	16	role=nc	10
+E1	conn	J6-17	PA9	-	J6	17	role=signal	10
+E1	conn	J6-18	PF10	-	J6	18	role=signal	10
+E1	conn	J6-19	PA12	-	J6	19	role=signal	10
+E1	conn	J6-20	PF11	-	J6	20	role=signal	10
+E1	conn	P110-1	GND	-	P110	1	role=gnd	11	LIN connector
+E1	conn	P110-2	GND	-	P110	2	role=gnd	11
+E1	conn	P110-3	VSUP3	-	P110	3	role=power	11	the SBC's Vsup3
+E1	conn	P110-4	LIN_BUS	-	P110	4	role=bus	11	SBC LIN pin
+E1	conn	P111-1	CANH	-	P111	1	role=bus	11	CAN connector
+E1	conn	P111-2	CANL	-	P111	2	role=bus	11
+E1	conn	P111-3	-	-	P111	3	role=unresolved	11	not legible in the schematic text or drawing
+E1	conn	P111-4	-	-	P111	4	role=unresolved	11	not legible in the schematic text or drawing

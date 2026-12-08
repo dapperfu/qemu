@@ -1,0 +1,183 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# DEVKIT-MPC5748G board netlist, as plans/tools/devkit_nets.py reads it.
+# Sources: schematic SCH-29030 (PDF SPF-29030) Rev. B, 27 Jun 2016,
+# reference/DEVKIT-MPC5748G_Schematic_RevB.pdf, and Rev. D, 3 Apr 2018,
+# reference/DEVKIT-MPC5748G_Schematic_RevD.pdf; "sheet" is the sheet
+# number, the same in both. The quick start guide (DEVKIT-MPC5748G_QSG,
+# v1, Sept 2016) agrees with both on every header pin below.
+# Columns and records as in plans/devkit-mpc5744p-nets.tsv; a net named
+# after a pad (PA12) is that pad's net. The MCU is the 176 LQFP-EP.
+revs	record	name	net	pad	part	pin	attrs	sheet	note
+B,D	rail	12V_IN	12V_IN	-	-	-	mv=12000	2	barrel jack P6
+B,D	rail	VIN	VIN	-	-	-	mv=12000	15	12V_IN through D7 to J13-1/15
+B,D	rail	5V0_SR	5V0_SR	-	-	-	mv=5000	2	from 12V_IN (U18) or USB 5 V, picked by J11
+B,D	rail	3V3_SR	3V3_SR	-	-	-	mv=3300	2	from 5V0_SR
+B,D	rail	PER_HVA	PER_HVA	-	-	-	mv=3300	2	3V3_SR through R135 (0 ohm); sheet 3: all MCU supplies at 3.3 V
+B,D	rail	LIN_VBAT	LIN_VBAT	-	-	-	mv=0	9	LIN supply only from P3-3: "LIN Physical Interface require 12V supply on pin P3-03" (QSG p. 10)
+B,D	rail	GND	GND	-	-	-	mv=0	1
+B,D	jumper	J11	-	-	J11	-	positions=1-2|2-3,default=1-2	2	1-2 external 12 V, 2-3 USB (sheet 2; QSG p. 9 calls 1-2 the default)
+B,D	pad	-	USR_LED1	PJ4	-	-	-	14
+B,D	pad	-	USR_LED2	PA0	-	-	-	14
+B,D	pad	-	USR_LED3	PA10	-	-	-	14
+B,D	pad	-	USR_LED4	PA4	-	-	-	14
+B,D	pad	-	USR_LED5	PA7	-	-	-	14
+B,D	pad	-	USR_LED6	PC4	-	-	-	14
+B,D	pad	-	USR_LED7	PH13	-	-	-	14
+B,D	pad	-	USR_LED8	PH5	-	-	-	14
+B,D	led	DS9	USR_LED1	-	DS9	C	active=low,supply=3V3_SR,r=270,color=unknown	14	R132
+B,D	led	DS10	USR_LED2	-	DS10	C	active=low,supply=3V3_SR,r=270,color=unknown	14	R136
+B	led	DS4	USR_LED3	-	DS4	C	active=low,supply=3V3_SR,r=270,color=unknown	14	R114
+D	led	DS4	USR_LED3	-	DS4	C	active=low,supply=3V3_SR,r=270,color=red	14	R114
+B,D	led	DS11	USR_LED4	-	DS11	C	active=low,supply=3V3_SR,r=270,color=unknown	14	R139
+B	led	DS5	USR_LED5	-	DS5	C	active=low,supply=3V3_SR,r=270,color=unknown	14	R115 270 ohm on Rev. B
+D	led	DS5	USR_LED5	-	DS5	C	active=low,supply=3V3_SR,r=220,color=green	14	R115 220 ohm on Rev. D
+B,D	led	DS7	USR_LED6	-	DS7	C	active=low,supply=3V3_SR,r=270,color=unknown	14	R123
+B,D	led	DS6	USR_LED7	-	DS6	C	active=low,supply=3V3_SR,r=270,color=unknown	14	R120
+B,D	led	DS8	USR_LED8	-	DS8	C	active=low,supply=3V3_SR,r=270,color=unknown	14	R129
+B,D	pad	-	PB_SW1	PA3	-	-	-	14	EIRQ0 through IMCR144
+B,D	pad	-	PB_SW2	PE12	-	-	-	14	EIRQ11 through IMCR155
+B,D	button	SW4	PB_SW1	-	SW4	3	active=high,supply=PER_HVA,pull=down,pull_r=10000	14	R137; silk SW1_PA3
+B,D	button	SW2	PB_SW2	-	SW2	3	active=high,supply=PER_HVA,pull=down,pull_r=10000	14	R11; silk SW2_PE12
+B,D	pad	-	PB4	PB4	-	-	-	14	ADC1_P[0] (the QSG says ADC0 CH9; the schematic net and the RM say ADC1_P[0])
+B,D	pot	RV1	PB4	-	RV1	2	hi=PER_HVA,lo=GND,r=5000	14	through R131 (0 ohm); C72 0.1 uF; TP5 silk ADC_PB4; also J14-2
+B,D	pad	-	TXD_USB_UART	PC8	-	-	-	10	LIN2TX (MSCR40 SSS 1)
+B,D	pad	-	RXD_USB_UART	PC9	-	-	-	10	LIN2RX (IMCR202 SSS 2)
+B,D	uart	OpenSDA-rx	TXD_USB_UART	-	U6	B2	dir=to_host	10	74LVC2T45 B2 to A2, DIR to GND; TP15 silk PC8
+B,D	uart	OpenSDA-tx	RXD_USB_UART	-	U2	B	dir=to_mcu	10	74LVCH1T45 A (RXD_K20) to B; TP13 silk PC9
+B,D	pad	-	CAN0_TX	PB0	-	-	-	9	CAN0TX (MSCR16 SSS 1), through R141 (0 ohm)
+B,D	pad	-	CAN0_RX	PB1	-	-	-	9	CAN0RX (IMCR188 SSS 2), through R142 (0 ohm)
+B	xcvr	U20-TXD	CAN0_TX	-	U20	TXD	bus=can,needs=5V0_SR,chip=MC33901WEF	9	STB pulled low by R138; R128 120 ohm across CANH/CANL; P5
+B	xcvr	U20-RXD	CAN0_RX	-	U20	RXD	bus=can,needs=5V0_SR,chip=MC33901WEF	9
+D	xcvr	U20-TXD	CAN0_TX	-	U20	TXD	bus=can,needs=5V0_SR,chip=TJA1044GT/3	9	STB pulled low by R138; R128 120 ohm through J16; P5
+D	xcvr	U20-RXD	CAN0_RX	-	U20	RXD	bus=can,needs=5V0_SR,chip=TJA1044GT/3	9
+D	jumper	J16	-	-	J16	-	positions=fitted|open,default=fitted	9	CAN termination, R128 120 ohm
+B,D	pad	-	LIN0_TX	PB2	-	-	-	9	LIN0TX (MSCR18 SSS 1), through R3 (0 ohm)
+B,D	pad	-	LIN0_RX	PB3	-	-	-	9	LIN0RX (IMCR200 SSS 2), through R17 (0 ohm)
+B,D	xcvr	U1-TXD	LIN0_TX	-	U1	TXD	bus=lin,needs=LIN_VBAT,chip=MC33662BLEF	9	EN to PER_HVA, WAKE to GND; LIN on P3-4
+B,D	xcvr	U1-RXD	LIN0_RX	-	U1	RXD	bus=lin,needs=LIN_VBAT,chip=MC33662BLEF	9
+B	device	TPV11	PH14	-	TPV11	1	role=test_point	15	silk PH14 (Rev. B only)
+B	device	TPV9	PH15	-	TPV9	1	role=test_point	15	silk PH15 (Rev. B only)
+D	device	J15-DAT0	PI3	-	J15	7	role=sd_card	14	micro SD holder (Rev. D only), SDHC_DATA0
+D	device	J15-DAT1	PI2	-	J15	8	role=sd_card	14	SDHC_DATA1
+D	device	J15-DAT2	PI1	-	J15	1	role=sd_card	14	SDHC_DATA2
+D	device	J15-DAT3	PI0	-	J15	2	role=sd_card	14	SDHC_DATA3
+D	device	J15-CMD	PE6	-	J15	3	role=sd_card	14	SDHC_CMD
+D	device	J15-CLK	PE7	-	J15	5	role=sd_card	14	SDHC_CLK
+D	device	J15-CD	PA1	-	J15	9	role=sd_card	14	CD_SW through R156 (0 ohm)
+B,D	mcupin	RESET_B	MCU-RSTx	-	U_MCU	RESET_B	-	5	dedicated pin
+B,D	conn	J2-1	PA6	-	J2	1	role=signal	15	LIN4RX
+B,D	conn	J2-2	PE6	-	J2	2	role=signal	15
+B,D	conn	J2-3	PA5	-	J2	3	role=signal	15	LIN4TX
+B,D	conn	J2-4	PE7	-	J2	4	role=signal	15
+B,D	conn	J2-5	PB10	-	J2	5	role=signal	15
+B,D	conn	J2-6	PE8	-	J2	6	role=signal	15
+B,D	conn	J2-7	PB11	-	J2	7	role=signal	15
+B,D	conn	J2-8	PE9	-	J2	8	role=signal	15
+B,D	conn	J2-9	PB12	-	J2	9	role=signal	15
+B,D	conn	J2-10	PE10	-	J2	10	role=signal	15
+B,D	conn	J2-11	PB13	-	J2	11	role=signal	15
+B,D	conn	J2-12	PE11	-	J2	12	role=signal	15
+B,D	conn	J2-13	PB14	-	J2	13	role=signal	15
+B,D	conn	J2-14	PF15	-	J2	14	role=signal	15
+B,D	conn	J2-15	PB15	-	J2	15	role=signal	15
+B,D	conn	J2-16	PE13	-	J2	16	role=signal	15
+B,D	conn	J3-1	PA1	-	J3	1	role=signal	15
+B,D	conn	J3-2	PA12	-	J3	2	role=signal	15
+B,D	conn	J3-3	PA2	-	J3	3	role=signal	15
+B,D	conn	J3-4	PA13	-	J3	4	role=signal	15
+B,D	conn	J3-5	PF3	-	J3	5	role=signal	15
+B,D	conn	J3-6	PA14	-	J3	6	role=signal	15
+B,D	conn	J3-7	PF0	-	J3	7	role=signal	15
+B,D	conn	J3-8	PA15	-	J3	8	role=signal	15
+B,D	conn	J3-9	PF1	-	J3	9	role=signal	15
+B,D	conn	J3-10	PI6	-	J3	10	role=signal	15
+B,D	conn	J3-11	PF2	-	J3	11	role=signal	15
+B,D	conn	J3-12	PI7	-	J3	12	role=signal	15
+B,D	conn	J3-13	GND	-	J3	13	role=gnd	15
+B,D	conn	J3-14	PG6	-	J3	14	role=signal	15
+B,D	conn	J3-15	-	-	J3	15	role=nc	15
+B,D	conn	J3-16	PG7	-	J3	16	role=signal	15
+B,D	conn	J3-17	PI0	-	J3	17	role=signal	15	pull-up R6 not fitted
+B,D	conn	J3-18	PG8	-	J3	18	role=signal	15
+B,D	conn	J3-19	PI1	-	J3	19	role=signal	15	pull-up R5 not fitted
+B,D	conn	J3-20	PG9	-	J3	20	role=signal	15
+B,D	conn	J4-1	PG2	-	J4	1	role=signal	15
+B,D	conn	J4-2	PG4	-	J4	2	role=signal	15
+B,D	conn	J4-3	PG3	-	J4	3	role=signal	15
+B,D	conn	J4-4	PG5	-	J4	4	role=signal	15
+B,D	conn	J4-5	PH4	-	J4	5	role=signal	15	pull-up R7 not fitted
+B,D	conn	J4-6	PC10	-	J4	6	role=signal	15
+B,D	conn	J4-7	PH3	-	J4	7	role=signal	15	pull-up R8 not fitted
+B,D	conn	J4-8	PC11	-	J4	8	role=signal	15
+B,D	conn	J4-9	PI3	-	J4	9	role=signal	15
+B,D	conn	J4-10	PER_HVA	-	J4	10	role=power	15
+B,D	conn	J4-11	PI2	-	J4	11	role=signal	15
+B,D	conn	J4-12	GND	-	J4	12	role=gnd	15
+B,D	conn	J4-13	PC7	-	J4	13	role=signal	15
+B,D	conn	J4-14	PE1	-	J4	14	role=signal	15
+B,D	conn	J4-15	PC6	-	J4	15	role=signal	15
+B,D	conn	J4-16	PE0	-	J4	16	role=signal	15
+B,D	conn	J4-17	PF13	-	J4	17	role=signal	15
+B,D	conn	J4-18	PE4	-	J4	18	role=signal	15
+B,D	conn	J4-19	PF12	-	J4	19	role=signal	15
+B,D	conn	J4-20	PE5	-	J4	20	role=signal	15
+B,D	conn	J12-1	PD15	-	J12	1	role=signal	15
+B,D	conn	J12-2	PD12	-	J12	2	role=signal	15
+B,D	conn	J12-3	PD14	-	J12	3	role=signal	15
+B,D	conn	J12-4	PD10	-	J12	4	role=signal	15
+B,D	conn	J12-5	PD13	-	J12	5	role=signal	15
+B,D	conn	J12-6	PD9	-	J12	6	role=signal	15
+B,D	conn	J12-7	PH8	-	J12	7	role=signal	15
+B,D	conn	J12-8	PD8	-	J12	8	role=signal	15
+B,D	conn	J12-9	PH7	-	J12	9	role=signal	15
+B,D	conn	J12-10	PER_HVA	-	J12	10	role=power	15
+B,D	conn	J12-11	PH6	-	J12	11	role=signal	15
+B,D	conn	J12-12	GND	-	J12	12	role=gnd	15
+B,D	conn	J12-13	PJ3	-	J12	13	role=signal	15
+B,D	conn	J12-14	PD7	-	J12	14	role=signal	15
+B,D	conn	J12-15	PJ2	-	J12	15	role=signal	15
+B,D	conn	J12-16	PD6	-	J12	16	role=signal	15
+B,D	conn	J12-17	PJ1	-	J12	17	role=signal	15
+B,D	conn	J12-18	PD5	-	J12	18	role=signal	15
+B,D	conn	J12-19	PJ0	-	J12	19	role=signal	15
+B,D	conn	J12-20	PD4	-	J12	20	role=signal	15
+B,D	conn	J13-1	VIN	-	J13	1	role=power	15
+B,D	conn	J13-2	PF11	-	J13	2	role=signal	15
+B,D	conn	J13-3	PER_HVA	-	J13	3	role=power	15
+B,D	conn	J13-4	PF10	-	J13	4	role=signal	15
+B,D	conn	J13-5	MCU-RSTx	-	J13	5	role=signal	15	the MCU reset line
+B,D	conn	J13-6	PF6	-	J13	6	role=signal	15
+B,D	conn	J13-7	3V3_SR	-	J13	7	role=power	15
+B,D	conn	J13-8	PF4	-	J13	8	role=signal	15
+B,D	conn	J13-9	5V0_SR	-	J13	9	role=power	15
+B,D	conn	J13-10	PF5	-	J13	10	role=signal	15
+B,D	conn	J13-11	GND	-	J13	11	role=gnd	15
+B,D	conn	J13-12	PF7	-	J13	12	role=signal	15
+B,D	conn	J13-13	GND	-	J13	13	role=gnd	15
+B,D	conn	J13-14	PF8	-	J13	14	role=signal	15
+B,D	conn	J13-15	VIN	-	J13	15	role=power	15
+B,D	conn	J13-16	PF9	-	J13	16	role=signal	15
+B,D	conn	J14-1	PG13	-	J14	1	role=signal	15
+B,D	conn	J14-2	PB4	-	J14	2	role=signal	15	also the potentiometer wiper
+B,D	conn	J14-3	PG12	-	J14	3	role=signal	15
+B,D	conn	J14-4	PB5	-	J14	4	role=signal	15
+B,D	conn	J14-5	PI8	-	J14	5	role=signal	15
+B,D	conn	J14-6	PB6	-	J14	6	role=signal	15
+B,D	conn	J14-7	PI11	-	J14	7	role=signal	15
+B,D	conn	J14-8	PB7	-	J14	8	role=signal	15
+B,D	conn	J14-9	PI12	-	J14	9	role=signal	15
+B,D	conn	J14-10	PD0	-	J14	10	role=signal	15
+B,D	conn	J14-11	PI13	-	J14	11	role=signal	15
+B,D	conn	J14-12	PD1	-	J14	12	role=signal	15
+B,D	conn	J14-13	PI14	-	J14	13	role=signal	15
+B,D	conn	J14-14	PD2	-	J14	14	role=signal	15
+B,D	conn	J14-15	PI15	-	J14	15	role=signal	15
+B,D	conn	J14-16	PD3	-	J14	16	role=signal	15
+B,D	conn	P3-1	GND	-	P3	1	role=gnd	9	LIN connector
+B,D	conn	P3-2	GND	-	P3	2	role=gnd	9
+B,D	conn	P3-3	LIN_VBAT	-	P3	3	role=power	9	12 V in for the LIN transceiver
+B,D	conn	P3-4	LIN_BUS	-	P3	4	role=bus	9	U1 LIN pin
+B,D	conn	P5-1	CANH	-	P5	1	role=bus	9	CAN connector
+B,D	conn	P5-2	CANL	-	P5	2	role=bus	9
+B,D	conn	P5-3	-	-	P5	3	role=nc	9
+B,D	conn	P5-4	GND	-	P5	4	role=gnd	9
