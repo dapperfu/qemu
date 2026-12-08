@@ -1,0 +1,30 @@
+# e200 fork only. Not an upstream QEMU file.
+
+[package]
+name = "qemu-sil"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+description = "CLI laboratory instrument for the e200 SIL harness"
+
+[[bin]]
+name = "qemu-sil"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+qsi-capture.workspace = true
+qsi-client.workspace = true
+qsi-protocol.workspace = true
+qsi-signal.workspace = true
+qsi-test.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"

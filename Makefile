@@ -28,7 +28,8 @@ quiet-command = $(quiet-@)$(call quiet-command-run,$1,$2,$3)
 
 UNCHECKED_GOALS := TAGS gtags cscope ctags dist deb deb-clean \
     help check-help print-% \
-    docker docker-% lcitool-refresh vm-help vm-test vm-build-%
+    docker docker-% lcitool-refresh vm-help vm-test vm-build-% \
+    qemu-sil check-qemu-sil qemu-sil-clippy qemu-sil-clean
 
 all:
 .PHONY: all clean distclean recurse-all dist msi FORCE
@@ -285,6 +286,7 @@ include $(SRC_PATH)/tests/lcitool/Makefile.include
 include $(SRC_PATH)/tests/docker/Makefile.include
 include $(SRC_PATH)/tests/vm/Makefile.include
 include $(SRC_PATH)/scripts/deb.mak
+include $(SRC_PATH)/tools/qemu-sil/Makefile.include
 
 print-help-run = printf "  %-30s - %s\\n" "$1" "$2"
 print-help = @$(call print-help-run,$1,$2)
@@ -321,6 +323,12 @@ help:
 	$(call print-help,lcitool-help,Help about targets for managing build environment manifests)
 	$(call print-help,docker-help,Help about targets running tests inside containers)
 	$(call print-help,vm-help,Help about targets running tests inside VM)
+	@echo  ''
+	@echo  'e200 SIL client (tools/qemu-sil, Cargo; no Meson):'
+	$(call print-help,qemu-sil,Build the qemu-sil CLI (release))
+	$(call print-help,check-qemu-sil,Run the qemu-sil Cargo tests)
+	$(call print-help,qemu-sil-clippy,Clippy the qemu-sil workspace)
+	$(call print-help,qemu-sil-clean,Remove tools/qemu-sil/target)
 	@echo  ''
 	@echo  'Documentation targets:'
 	$(call print-help,html man,Build documentation in specified format)

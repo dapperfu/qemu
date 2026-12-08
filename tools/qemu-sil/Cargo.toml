@@ -1,0 +1,38 @@
+# e200 fork only. Not an upstream QEMU file.
+# Meson does not build this workspace. A QEMU build does not need Rust.
+
+[workspace]
+resolver = "2"
+members = [
+    "crates/qsi-protocol",
+    "crates/qsi-client",
+    "crates/qsi-capture",
+    "crates/qsi-signal",
+    "crates/qsi-test",
+    "crates/qemu-sil",
+]
+
+[workspace.package]
+edition = "2021"
+license = "GPL-2.0-or-later"
+publish = false
+rust-version = "1.83"
+
+[workspace.dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+csv = "1"
+qsi-capture = { path = "crates/qsi-capture" }
+qsi-client = { path = "crates/qsi-client" }
+qsi-protocol = { path = "crates/qsi-protocol" }
+qsi-signal = { path = "crates/qsi-signal" }
+qsi-test = { path = "crates/qsi-test" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+thiserror = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+vcd = "0.7"
+zip = { version = "2", default-features = false, features = ["deflate"] }
