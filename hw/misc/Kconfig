@@ -318,3 +318,6 @@ config E200_BOARD
 
 config MPC5748G_MC_ME
     bool
+
+config MPC5748G_SEMA42
+    bool

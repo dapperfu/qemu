@@ -160,6 +160,7 @@ system_ss.add(when: 'CONFIG_E200_TESTDEV', if_true: files('e200_testdev.c'))
 system_ss.add(when: 'CONFIG_E200_SIL', if_true: files('e200_sil.c'))
 system_ss.add(when: 'CONFIG_E200_BOARD', if_true: files('e200_board.c'))
 system_ss.add(when: 'CONFIG_MPC5748G_MC_ME', if_true: files('mpc5748g_mc_me.c'))
+system_ss.add(when: 'CONFIG_MPC5748G_SEMA42', if_true: files('mpc5748g_sema42.c'))
 
 system_ss.add(when: 'CONFIG_GRLIB', if_true: files('grlib_ahb_apb_pnp.c'))
 
