@@ -195,6 +195,8 @@ qtests_ppc = \
      'mpc5744p-intc-test', 'mpc5744p-pit-test', 'mpc5744p-flexcan-test',                           \
      'mpc5744p-adc-test', 'mpc5744p-siul2-test', 'devkit-mpc5744p-test',                       \
      'devkit-mpc5744p-sil-test'] : []) +                                                           \
+  (config_all_devices.has_key('CONFIG_DEVKIT_MPC5748G') ?                                          \
+    ['devkit-mpc5748g-test'] : []) +                                                               \
   ['boot-order-test']
 
 qtests_ppc64 = \
@@ -462,6 +464,13 @@ qtests = {
   'virtio-net-failover': test_migration_files,
   'vmgenid-test': files('boot-sector.c', 'acpi-utils.c'),
   'netdev-socket': files('netdev-socket.c', '../unit/socket-helpers.c'),
+}
+
+# e200 fork: the qtest reads the netlist to check the machine's hash
+qtests += {
+  'devkit-mpc5748g-test': [declare_dependency(compile_args: [
+    '-DDEVKIT_MPC5748G_NETS_TSV="' +
+    (meson.project_source_root() / 'plans/devkit-mpc5748g-nets.tsv') + '"'])],
 }
 
 if vnc.found()
