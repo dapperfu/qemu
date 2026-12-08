@@ -5,15 +5,24 @@
 # reference/DEVKIT-MPC5748G_Schematic_RevD.pdf; "sheet" is the sheet
 # number, the same in both. The quick start guide (DEVKIT-MPC5748G_QSG,
 # v1, Sept 2016) agrees with both on every header pin below.
+# Rev. D's history says "J2,J3,J4, J9,J12,J13&J14 are changed": on
+# sheet 15 the headers changed from Samtec ESQ stacking parts to
+# CON_2X10/SKT_2X8, and every pin of J2-J4 and J12-J14 carries the same
+# net in both revisions (checked pin by pin in the drawings). J9 is the
+# Ethernet PHY header of the replaced Ethernet section and is not here.
+# Regenerate hw/ppc/devkit_mpc5748g_nets.c.inc with the command in
+# plans/tools/devkit_nets.py; --check tells whether it is current.
 # Columns and records as in plans/devkit-mpc5744p-nets.tsv; a net named
 # after a pad (PA12) is that pad's net. The MCU is the 176 LQFP-EP.
 revs	record	name	net	pad	part	pin	attrs	sheet	note
+B	revision	SCH-29030	-	-	-	-	date=27 Jun 2016	-	Pilot Release
+D	revision	SCH-29030	-	-	-	-	date=3 Apr 2018	-	Ethernet section replaced, GPIO headers changed
 B,D	rail	12V_IN	12V_IN	-	-	-	mv=12000	2	barrel jack P6
 B,D	rail	VIN	VIN	-	-	-	mv=12000	15	12V_IN through D7 to J13-1/15
-B,D	rail	5V0_SR	5V0_SR	-	-	-	mv=5000	2	from 12V_IN (U18) or USB 5 V, picked by J11
+B,D	rail	5V0_SR	5V0_SR	-	-	-	mv=5000,source=J11	2	from 12V_IN (U18) or USB 5 V, picked by J11
 B,D	rail	3V3_SR	3V3_SR	-	-	-	mv=3300	2	from 5V0_SR
 B,D	rail	PER_HVA	PER_HVA	-	-	-	mv=3300	2	3V3_SR through R135 (0 ohm); sheet 3: all MCU supplies at 3.3 V
-B,D	rail	LIN_VBAT	LIN_VBAT	-	-	-	mv=0	9	LIN supply only from P3-3: "LIN Physical Interface require 12V supply on pin P3-03" (QSG p. 10)
+B,D	rail	LIN0-VSUP	LIN0-VSUP	-	-	-	mv=0	9	LIN supply only from P3-3: "LIN Physical Interface require 12V supply on pin P3-03" (QSG p. 10)
 B,D	rail	GND	GND	-	-	-	mv=0	1
 B,D	jumper	J11	-	-	J11	-	positions=1-2|2-3,default=1-2	2	1-2 external 12 V, 2-3 USB (sheet 2; QSG p. 9 calls 1-2 the default)
 B,D	pad	-	USR_LED1	PJ4	-	-	-	14
@@ -42,19 +51,20 @@ B,D	pad	-	PB4	PB4	-	-	-	14	ADC1_P[0] (the QSG says ADC0 CH9; the schematic net a
 B,D	pot	RV1	PB4	-	RV1	2	hi=PER_HVA,lo=GND,r=5000	14	through R131 (0 ohm); C72 0.1 uF; TP5 silk ADC_PB4; also J14-2
 B,D	pad	-	TXD_USB_UART	PC8	-	-	-	10	LIN2TX (MSCR40 SSS 1)
 B,D	pad	-	RXD_USB_UART	PC9	-	-	-	10	LIN2RX (IMCR202 SSS 2)
-B,D	uart	OpenSDA-rx	TXD_USB_UART	-	U6	B2	dir=to_host	10	74LVC2T45 B2 to A2, DIR to GND; TP15 silk PC8
-B,D	uart	OpenSDA-tx	RXD_USB_UART	-	U2	B	dir=to_mcu	10	74LVCH1T45 A (RXD_K20) to B; TP13 silk PC9
+B,D	uart	OpenSDA-rx	TXD_USB_UART	-	U6	B2	dir=to_host	10	74LVC2T45 B2 to A2, DIR to GND; TP15 silk PC8 on Rev. D
+B,D	uart	OpenSDA-tx	RXD_USB_UART	-	U2	B	dir=to_mcu	10	74LVCH1T45 A (RXD_K20) to B; TP13 silk PC9 on Rev. D
 B,D	pad	-	CAN0_TX	PB0	-	-	-	9	CAN0TX (MSCR16 SSS 1), through R141 (0 ohm)
 B,D	pad	-	CAN0_RX	PB1	-	-	-	9	CAN0RX (IMCR188 SSS 2), through R142 (0 ohm)
-B	xcvr	U20-TXD	CAN0_TX	-	U20	TXD	bus=can,needs=5V0_SR,chip=MC33901WEF	9	STB pulled low by R138; R128 120 ohm across CANH/CANL; P5
+B	xcvr	U20-TXD	CAN0_TX	-	U20	TXD	bus=can,needs=5V0_SR,chip=MC33901WEF	9	STB (CAN0-S, TPV15) pulled low by R119 4.7 kohm: normal mode; R128 (120 ohm) DNP on Rev. B: no termination; P5
 B	xcvr	U20-RXD	CAN0_RX	-	U20	RXD	bus=can,needs=5V0_SR,chip=MC33901WEF	9
-D	xcvr	U20-TXD	CAN0_TX	-	U20	TXD	bus=can,needs=5V0_SR,chip=TJA1044GT/3	9	STB pulled low by R138; R128 120 ohm through J16; P5
+D	xcvr	U20-TXD	CAN0_TX	-	U20	TXD	bus=can,needs=5V0_SR,chip=TJA1044GT/3	9	STB (CAN0-S, TPV15) pulled low by R119 4.7 kohm: normal mode; P5
 D	xcvr	U20-RXD	CAN0_RX	-	U20	RXD	bus=can,needs=5V0_SR,chip=TJA1044GT/3	9
-D	jumper	J16	-	-	J16	-	positions=fitted|open,default=fitted	9	CAN termination, R128 120 ohm
+D	jumper	J16	-	-	J16	-	positions=fitted|open,default=fitted	9	CAN termination, drawn DEFAULT(CLOSED)
+D	device	R128	CAN0-CANH	-	R128	1	role=termination,r=120,to=CAN0-CANL,jumper=J16,on=fitted	9	120 ohm across the bus while J16 is fitted
 B,D	pad	-	LIN0_TX	PB2	-	-	-	9	LIN0TX (MSCR18 SSS 1), through R3 (0 ohm)
 B,D	pad	-	LIN0_RX	PB3	-	-	-	9	LIN0RX (IMCR200 SSS 2), through R17 (0 ohm)
-B,D	xcvr	U1-TXD	LIN0_TX	-	U1	TXD	bus=lin,needs=LIN_VBAT,chip=MC33662BLEF	9	EN to PER_HVA, WAKE to GND; LIN on P3-4
-B,D	xcvr	U1-RXD	LIN0_RX	-	U1	RXD	bus=lin,needs=LIN_VBAT,chip=MC33662BLEF	9
+B,D	xcvr	U1-TXD	LIN0_TX	-	U1	TXD	bus=lin,needs=LIN0-VSUP,chip=MC33662BLEF	9	EN to PER_HVA, WAKE to GND; LIN on P3-4
+B,D	xcvr	U1-RXD	LIN0_RX	-	U1	RXD	bus=lin,needs=LIN0-VSUP,chip=MC33662BLEF	9
 B	device	TPV11	PH14	-	TPV11	1	role=test_point	15	silk PH14 (Rev. B only)
 B	device	TPV9	PH15	-	TPV9	1	role=test_point	15	silk PH15 (Rev. B only)
 D	device	J15-DAT0	PI3	-	J15	7	role=sd_card	14	micro SD holder (Rev. D only), SDHC_DATA0
@@ -64,7 +74,14 @@ D	device	J15-DAT3	PI0	-	J15	2	role=sd_card	14	SDHC_DATA3
 D	device	J15-CMD	PE6	-	J15	3	role=sd_card	14	SDHC_CMD
 D	device	J15-CLK	PE7	-	J15	5	role=sd_card	14	SDHC_CLK
 D	device	J15-CD	PA1	-	J15	9	role=sd_card	14	CD_SW through R156 (0 ohm)
-B,D	mcupin	RESET_B	MCU-RSTx	-	U_MCU	RESET_B	-	5	dedicated pin
+B,D	mcupin	RESET_B	MCU-RSTx	-	U_MCU	RESET_B	-	5	dedicated pin; from the STM6315 (U7) RST through R21 (0 ohm), bidirectional; DS3 (red, MCU_RST) lit while low
+B,D	device	SW1	RST-SWITCHx	-	SW1	1	role=reset_button	5	silk RESET; R35 10 kohm pull-up; U11A ANDs it with the debugger reset into SYSTEM-RSTx, the STM6315 MR input
+B,D	mcupin	EXTAL	MCU-EXTAL	-	U_MCU	EXTAL	-	7	dedicated pin
+B,D	mcupin	XTAL	MCU-XTAL	-	U_MCU	XTAL	-	7	dedicated pin
+B,D	device	Y5	MCU-EXTAL	-	Y5	1	role=crystal,hz=40000000,to=MCU-XTAL	6	CX3225GA40000D0PTVCC, 12 pF C80/C81; R133 1 Mohm DNP
+B,D	device	Y4	EXTAL32	-	Y4	2	role=crystal,hz=32768,to=XTAL32	6	ABS07-32.768KHZ-T on PB9 (OSC32K_EXTAL) and PB8 (OSC32K_XTAL); R130 1 Mohm DNP
+B,D	pad	-	EXTAL32	PB9	-	-	-	7	OSC32K_EXTAL
+B,D	pad	-	XTAL32	PB8	-	-	-	7	OSC32K_XTAL
 B,D	conn	J2-1	PA6	-	J2	1	role=signal	15	LIN4RX
 B,D	conn	J2-2	PE6	-	J2	2	role=signal	15
 B,D	conn	J2-3	PA5	-	J2	3	role=signal	15	LIN4TX
@@ -97,17 +114,17 @@ B,D	conn	J3-13	GND	-	J3	13	role=gnd	15
 B,D	conn	J3-14	PG6	-	J3	14	role=signal	15
 B,D	conn	J3-15	-	-	J3	15	role=nc	15
 B,D	conn	J3-16	PG7	-	J3	16	role=signal	15
-B,D	conn	J3-17	PI0	-	J3	17	role=signal	15	pull-up R6 not fitted
+B,D	conn	J3-17	PI0	-	J3	17	role=signal	15	pull-up R6 4.7 kohm not fitted
 B,D	conn	J3-18	PG8	-	J3	18	role=signal	15
-B,D	conn	J3-19	PI1	-	J3	19	role=signal	15	pull-up R5 not fitted
+B,D	conn	J3-19	PI1	-	J3	19	role=signal	15	pull-up R5 4.7 kohm not fitted
 B,D	conn	J3-20	PG9	-	J3	20	role=signal	15
 B,D	conn	J4-1	PG2	-	J4	1	role=signal	15
 B,D	conn	J4-2	PG4	-	J4	2	role=signal	15
 B,D	conn	J4-3	PG3	-	J4	3	role=signal	15
 B,D	conn	J4-4	PG5	-	J4	4	role=signal	15
-B,D	conn	J4-5	PH4	-	J4	5	role=signal	15	pull-up R7 not fitted
+B,D	conn	J4-5	PH4	-	J4	5	role=signal	15	pull-up R8 4.7 kohm not fitted
 B,D	conn	J4-6	PC10	-	J4	6	role=signal	15
-B,D	conn	J4-7	PH3	-	J4	7	role=signal	15	pull-up R8 not fitted
+B,D	conn	J4-7	PH3	-	J4	7	role=signal	15	pull-up R7 4.7 kohm not fitted
 B,D	conn	J4-8	PC11	-	J4	8	role=signal	15
 B,D	conn	J4-9	PI3	-	J4	9	role=signal	15
 B,D	conn	J4-10	PER_HVA	-	J4	10	role=power	15
@@ -175,9 +192,9 @@ B,D	conn	J14-15	PI15	-	J14	15	role=signal	15
 B,D	conn	J14-16	PD3	-	J14	16	role=signal	15
 B,D	conn	P3-1	GND	-	P3	1	role=gnd	9	LIN connector
 B,D	conn	P3-2	GND	-	P3	2	role=gnd	9
-B,D	conn	P3-3	LIN_VBAT	-	P3	3	role=power	9	12 V in for the LIN transceiver
-B,D	conn	P3-4	LIN_BUS	-	P3	4	role=bus	9	U1 LIN pin
-B,D	conn	P5-1	CANH	-	P5	1	role=bus	9	CAN connector
-B,D	conn	P5-2	CANL	-	P5	2	role=bus	9
+B,D	conn	P3-3	LIN0-VSUP	-	P3	3	role=power	9	12 V in for the LIN transceiver
+B,D	conn	P3-4	LIN0-LIN	-	P3	4	role=bus	9	U1 LIN pin; master pull-up 1 kohm through R4 (0 ohm) across J5 (DNP), D1, R1||R2 2.0 kohm
+B,D	conn	P5-1	CAN0-CANH	-	P5	1	role=bus	9	CAN connector
+B,D	conn	P5-2	CAN0-CANL	-	P5	2	role=bus	9
 B,D	conn	P5-3	-	-	P5	3	role=nc	9
 B,D	conn	P5-4	GND	-	P5	4	role=gnd	9
