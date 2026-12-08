@@ -20,14 +20,43 @@ extracted from the reference manual, then writes:
   plans/tools/devkit_nets.py plans/devkit-mpc5744p-nets.tsv \\
       --pinmux plans/mpc5744p-pinmux.tsv --package lqfp144 \\
       --board DEVKIT-MPC5744P --prefix devkit_mpc5744p \\
+      --source "E1=SCH-29333 Rev. E1 (23 May 2019)" \\
       --c hw/ppc/devkit_mpc5744p_nets.c.inc \\
       --rst docs/system/ppc/devkit-mpc5744p-pins.rst.inc
 
-What is checked: every pad exists and is bonded in the package; no pad is
-on two nets; every connector has pins 1 to N once each; every net a
-connector pin, LED, button, potentiometer, transceiver or link names is
-on a pad, a rail or another part; every link names a jumper and one of
-its positions; every jumper default is one of its positions.
+  plans/tools/devkit_nets.py plans/devkit-mpc5748g-nets.tsv \\
+      --pinmux plans/mpc5748g-pinmux.tsv --package lqfp176 \\
+      --board DEVKIT-MPC5748G --prefix devkit_mpc5748g \\
+      --c hw/ppc/devkit_mpc5748g_nets.c.inc
+
+The output depends on the two TSV files and the arguments only, so the
+same inputs always give the same bytes. With --check the files named by
+--c and --rst are compared with what would be written instead of being
+written; any difference, including a stale netlist hash, is an error.
+
+The schematic of a revision comes from its "revision" row, or from
+--source REV=TEXT for a netlist without one.
+
+What is checked, for each revision:
+  - records, attributes and their values: an element or attribute the
+    board model cannot represent is an error, not a silent omission;
+  - duplicate IDs: a name used twice by the same kind of record, the
+    same pad listed twice, a connector pin twice;
+  - pads: every pad exists in the MCU table and is bonded in the
+    package; no pad is on two nets, no net on two pads;
+  - connectors: the name is <part>-<pin>, pins are 1 to N once each;
+  - conflicting aliases: one part terminal (part:<part>:<pin>) on two
+    nets, or a net whose name is a pad but which is on another pad;
+  - missing terminals: a part, pin or required attribute left out;
+  - routes: links name a jumper and one of its positions, every jumper
+    default is one of its positions, a link does not join a net to
+    itself, two pads, or two rails at different voltages; with the
+    default jumpers no net reaches two pads or two rails at different
+    voltages;
+  - orphans: a net that only one link names and nothing else uses, a
+    jumper that no link, part or rail (source=) refers to;
+  - every net a connector pin, LED, button, potentiometer, transceiver
+    or link names is on a pad, a rail or another part.
 """
 
 import argparse
@@ -37,9 +66,68 @@ import re
 import sys
 
 PAD_RE = re.compile(r'^P[A-Z]\d{1,2}$')
+PART_RE = re.compile(r'^[A-Z][A-Z0-9_]*$')
 RECORDS = ('rail', 'pad', 'mcupin', 'conn', 'led', 'button', 'pot',
-           'jumper', 'link', 'xcvr', 'uart', 'device')
+           'jumper', 'link', 'xcvr', 'uart', 'device', 'revision')
 ROLES = ('signal', 'power', 'gnd', 'nc', 'bus', 'unresolved')
+DEVICE_ROLES = ('test_point', 'sd_card', 'crystal', 'termination',
+                'reset_button', 'sbc_spi', 'sbc_analog_out',
+                'sbc_fccu_monitor')
+
+# The attributes each record takes: {name: (required, check)}
+INT = re.compile(r'^\d+$')
+
+
+def one_of(*values):
+    return lambda v: v in values
+
+
+def is_int(v):
+    return bool(INT.match(v))
+
+
+def anything(v):
+    return v != ''
+
+
+ATTRS = {
+    'rail': {'mv': (True, is_int), 'source': (False, anything)},
+    'pad': {},
+    'mcupin': {},
+    'conn': {'role': (True, one_of(*ROLES))},
+    'led': {'active': (True, one_of('low', 'high')),
+            'supply': (True, anything), 'r': (False, is_int),
+            'color': (False, anything)},
+    'button': {'active': (True, one_of('low', 'high')),
+               'supply': (True, anything),
+               'pull': (False, one_of('up', 'down')),
+               'pull_r': (False, is_int)},
+    'pot': {'hi': (True, anything), 'lo': (True, anything),
+            'r': (False, is_int)},
+    'jumper': {'positions': (True, anything), 'default': (True, anything)},
+    'link': {'to': (True, anything),
+             'kind': (True, one_of('ltrans', 'jumper', 'resistor')),
+             'jumper': (False, anything), 'on': (False, anything),
+             'chip': (False, anything), 'dir': (False, anything),
+             'vccb': (False, anything)},
+    'xcvr': {'bus': (True, one_of('can', 'lin', 'flexray')),
+             'needs': (True, anything), 'chip': (False, anything)},
+    'uart': {'dir': (True, one_of('to_host', 'to_mcu'))},
+    'device': {'role': (True, one_of(*DEVICE_ROLES)),
+               'via': (False, anything), 'hz': (False, is_int),
+               'r': (False, is_int), 'to': (False, anything),
+               'jumper': (False, anything), 'on': (False, anything)},
+    'revision': {'date': (True, anything)},
+}
+
+# Records that name a part terminal, and the columns they must fill
+TERMINALS = {
+    'conn': ('part', 'pin'), 'led': ('part', 'pin'),
+    'button': ('part', 'pin'), 'pot': ('part', 'pin'),
+    'xcvr': ('part', 'pin'), 'uart': ('part', 'pin'),
+    'device': ('part', 'pin'), 'mcupin': ('part', 'pin'),
+    'link': ('part',), 'jumper': ('part',),
+}
 
 
 def die(why):
@@ -54,8 +142,49 @@ def attrs(text, where):
         key, sep, val = item.partition('=')
         if not sep:
             die('%s: attribute "%s" has no value' % (where, item))
+        if key in out:
+            die('%s: attribute %s twice' % (where, key))
         out[key] = val
     return out
+
+
+def check_attrs(r):
+    allowed = ATTRS[r['record']]
+    for key, val in r['attrs'].items():
+        if key not in allowed:
+            die('%s: %s has no attribute "%s" the board model can '
+                'represent' % (r['where'], r['record'], key))
+        if not allowed[key][1](val):
+            die('%s: %s=%s is not supported' % (r['where'], key, val))
+    for key, (required, _) in allowed.items():
+        if required and key not in r['attrs']:
+            die('%s: %s needs %s=' % (r['where'], r['record'], key))
+
+
+def check_terminal(r):
+    for col in TERMINALS.get(r['record'], ()):
+        if r[col] in ('', '-'):
+            die('%s: %s %s has no %s' % (r['where'], r['record'],
+                                          r['name'], col))
+    if r['record'] in TERMINALS and not PART_RE.match(r['part']):
+        die('%s: "%s" is not a part designator' % (r['where'], r['part']))
+    if r['record'] == 'conn':
+        if not INT.match(r['pin']) or int(r['pin']) < 1:
+            die('%s: connector pin "%s"' % (r['where'], r['pin']))
+        if r['name'] != '%s-%s' % (r['part'], r['pin']):
+            die('%s: connector pin %s-%s is named %s' % (
+                r['where'], r['part'], r['pin'], r['name']))
+    if r['record'] == 'jumper' and r['name'] != r['part']:
+        die('%s: jumper %s on part %s' % (r['where'], r['name'],
+                                          r['part']))
+    if r['record'] == 'pad' and r['pad'] in ('', '-'):
+        die('%s: pad row without a pad' % r['where'])
+    if r['record'] not in ('pad', 'revision', 'jumper') and \
+            r['net'] in ('', '-') and \
+            not (r['record'] == 'conn' and
+                 r['attrs'].get('role') in ('nc', 'unresolved')):
+        die('%s: %s %s is on no net' % (r['where'], r['record'],
+                                         r['name']))
 
 
 def read_nets(path):
@@ -69,13 +198,20 @@ def read_nets(path):
             if cols is None:
                 cols = cells
                 continue
+            if len(cells) > len(cols):
+                die('%s:%d: %d columns, the header has %d' % (
+                    path, n, len(cells), len(cols)))
             r = dict(zip(cols, cells + [''] * (len(cols) - len(cells))))
             where = '%s:%d' % (path, n)
             if r['record'] not in RECORDS:
                 die('%s: unknown record "%s"' % (where, r['record']))
             r['revs'] = r['revs'].split(',')
+            if '' in r['revs'] or len(set(r['revs'])) != len(r['revs']):
+                die('%s: revisions "%s"' % (where, ','.join(r['revs'])))
             r['attrs'] = attrs(r['attrs'], where)
             r['where'] = where
+            check_attrs(r)
+            check_terminal(r)
             rows.append(r)
     return rows
 
@@ -106,15 +242,54 @@ def read_pinmux(path, package):
 
 def jumper_positions(r):
     pos = r['attrs'].get('positions', '').split('|')
-    if not pos or r['attrs'].get('default') not in pos:
+    if '' in pos or len(set(pos)) != len(pos):
+        die('%s: positions "%s"' % (r['where'],
+                                    r['attrs'].get('positions')))
+    if r['attrs'].get('default') not in pos:
         die('%s: default not among the positions' % r['where'])
     return pos
+
+
+def check_ids(mine, rev):
+    """Duplicate IDs and conflicting aliases of one revision."""
+    seen = {}
+    for r in mine:
+        if r['record'] == 'pad':
+            key = ('pad', r['pad'], r['net'])
+        else:
+            key = (r['record'], r['name'])
+        if key in seen:
+            die('%s: %s %s already at %s' % (r['where'], key[0], key[1],
+                                             seen[key]))
+        seen[key] = r['where']
+    # One part terminal is one node: part:<part>:<pin>
+    term = {}
+    for r in mine:
+        if r['record'] not in ('conn', 'led', 'button', 'pot', 'xcvr',
+                               'uart', 'device', 'mcupin', 'link'):
+            continue
+        if r['pin'] in ('', '-') or r['net'] in ('', '-'):
+            continue
+        key = (r['part'], r['pin'])
+        if key in term and term[key][0] != r['net']:
+            die('rev %s: %s: part:%s:%s is %s here and %s at %s' % (
+                rev, r['where'], r['part'], r['pin'], r['net'],
+                term[key][0], term[key][1]))
+        term[key] = (r['net'], r['where'])
+
+
+def link_ends(r):
+    return r['net'], r['attrs']['to']
 
 
 def check_rev(rows, rev, pads):
     """The checked description of one revision."""
     mine = [r for r in rows if rev in r['revs']]
+    check_ids(mine, rev)
     rails = {r['net']: r for r in mine if r['record'] == 'rail'}
+    for net, r in rails.items():
+        if r['name'] != net:
+            die('%s: rail %s on net %s' % (r['where'], r['name'], net))
     jumpers = {r['part']: r for r in mine if r['record'] == 'jumper'}
     for r in jumpers.values():
         jumper_positions(r)
@@ -124,12 +299,19 @@ def check_rev(rows, rev, pads):
             continue
         if r['pad'] not in pads:
             die('%s: no pad %s in the MCU table' % (r['where'], r['pad']))
+        if PAD_RE.match(r['net']) and r['net'] != r['pad']:
+            die('%s: net %s is named after another pad than %s' % (
+                r['where'], r['net'], r['pad']))
+        if r['net'] in rails:
+            die('%s: pad %s on rail %s' % (r['where'], r['pad'], r['net']))
         if r['net'] in pad_of and pad_of[r['net']] != r['pad']:
             die('%s: net %s on two pads' % (r['where'], r['net']))
         pad_of[r['net']] = r['pad']
     known = set(rails) | set(pad_of)
     for r in mine:
         if r['record'] in ('xcvr', 'uart', 'device', 'mcupin'):
+            known.add(r['net'])
+        if r['record'] == 'conn' and r['attrs']['role'] == 'bus':
             known.add(r['net'])
         if r['record'] == 'link':
             known.add(r['net'])
@@ -155,18 +337,22 @@ def check_rev(rows, rev, pads):
         if r['record'] != 'conn':
             continue
         role = r['attrs'].get('role')
-        if role not in ROLES:
-            die('%s: role "%s"' % (r['where'], role))
         pin = int(r['pin'])
         if pin in conns[r['part']]:
             die('%s: %s-%d twice' % (r['where'], r['part'], pin))
-        if role in ('signal', 'power', 'gnd', 'bus') and r['net'] not in \
-                known and role != 'bus':
+        if role in ('signal', 'power', 'gnd') and r['net'] not in known:
             die('%s: net %s goes nowhere' % (r['where'], r['net']))
+        if role in ('power', 'gnd') and r['net'] not in rails:
+            die('%s: %s pin on %s, which is not a rail' % (
+                r['where'], role, r['net']))
+        if role == 'nc' and r['net'] in known:
+            die('%s: unconnected pin on net %s, which goes somewhere' % (
+                r['where'], r['net']))
         conns[r['part']][pin] = r
     for part, pins in conns.items():
         if sorted(pins) != list(range(1, max(pins) + 1)):
             die('rev %s: %s has pins %s' % (rev, part, sorted(pins)))
+    used_jumpers = set()
     for r in mine:
         if r['record'] in ('led', 'button', 'pot', 'xcvr', 'uart',
                            'device') and r['net'] not in known:
@@ -175,7 +361,7 @@ def check_rev(rows, rev, pads):
             val = r['attrs'].get(key)
             if val and val not in rails:
                 die('%s: %s=%s is not a rail' % (r['where'], key, val))
-        if r['record'] == 'link':
+        if r['record'] in ('link', 'device'):
             j = r['attrs'].get('jumper')
             if j:
                 if j not in jumpers:
@@ -183,8 +369,88 @@ def check_rev(rows, rev, pads):
                 if r['attrs'].get('on') not in jumper_positions(jumpers[j]):
                     die('%s: %s has no position %s' % (r['where'], j,
                                                        r['attrs'].get('on')))
+                used_jumpers.add(j)
+            elif 'on' in r['attrs']:
+                die('%s: on= without jumper=' % r['where'])
+        for key in ('vccb', 'source'):
+            v = r['attrs'].get(key)
+            if v and r['record'] in ('link', 'rail'):
+                if v not in jumpers:
+                    die('%s: %s=%s is not a jumper' % (r['where'], key, v))
+                used_jumpers.add(v)
+        if r['record'] == 'device' and r['attrs'].get('to') and \
+                r['attrs']['to'] not in known:
+            die('%s: net %s goes nowhere' % (r['where'], r['attrs']['to']))
+    for j, r in jumpers.items():
+        if j not in used_jumpers:
+            die('%s: jumper %s changes nothing: no link or part names it'
+                % (r['where'], j))
+    check_routes(mine, rev, rails, pad_of)
     return dict(rows=mine, rails=rails, jumpers=jumpers, pad_of=pad_of,
                 conns=conns)
+
+
+def check_routes(mine, rev, rails, pad_of):
+    """Links, orphan nets, and what the default jumpers connect."""
+    links = [r for r in mine if r['record'] == 'link']
+    uses = collections.Counter()
+    for r in mine:
+        if r['record'] != 'link' and r['net'] not in ('', '-'):
+            uses[r['net']] += 1
+        if r['record'] == 'device' and r['attrs'].get('to'):
+            uses[r['attrs']['to']] += 1
+    for r in links:
+        a, b = link_ends(r)
+        if a == b:
+            die('%s: link %s joins %s to itself' % (r['where'], r['name'],
+                                                    a))
+        if a in rails and b in rails:
+            mv = {int(rails[n]['attrs']['mv']) for n in (a, b)} - {0}
+            if len(mv) > 1:
+                die('%s: link %s joins rails %s and %s at %s mV' % (
+                    r['where'], r['name'], a, b, sorted(mv)))
+        if a in pad_of and b in pad_of:
+            die('%s: link %s joins pads %s and %s' % (
+                r['where'], r['name'], pad_of[a], pad_of[b]))
+        if r['attrs']['kind'] == 'jumper' and 'jumper' not in r['attrs']:
+            die('%s: jumper link %s names no jumper' % (r['where'],
+                                                       r['name']))
+    for r in links:
+        for net in link_ends(r):
+            if net in rails or net in pad_of or uses[net]:
+                continue
+            others = [x for x in links if x is not r and net in link_ends(x)]
+            if not others:
+                die('%s: net %s is an orphan: only link %s names it' % (
+                    r['where'], net, r['name']))
+    # The default jumper positions: union-find over the conducting links
+    parent = {}
+
+    def find(x):
+        parent.setdefault(x, x)
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    desc = dict(jumpers={r['part']: r for r in mine
+                         if r['record'] == 'jumper'})
+    for r in links:
+        if conducting(desc, r):
+            a, b = link_ends(r)
+            parent[find(a)] = find(b)
+    groups = collections.defaultdict(set)
+    for net in parent:
+        groups[find(net)].add(net)
+    for nets in groups.values():
+        on_pads = sorted({pad_of[n] for n in nets if n in pad_of})
+        if len(on_pads) > 1:
+            die('rev %s: the default jumpers join pads %s (nets %s)' % (
+                rev, on_pads, sorted(nets)))
+        mv = {int(rails[n]['attrs']['mv']) for n in nets if n in rails}
+        if len(mv - {0}) > 1:
+            die('rev %s: the default jumpers join rails at %s mV (nets %s)'
+                % (rev, sorted(mv), sorted(nets)))
 
 
 def conducting(desc, link):
@@ -238,6 +504,8 @@ def c_rev(desc, args, rev, pads):
     for n in sorted(desc['rails']):
         net(n)
     for r in desc['rows']:
+        if r['record'] == 'revision':
+            continue
         if r['net'] not in ('', '-'):
             net(r['net'])
         if r['record'] == 'link':
@@ -375,6 +643,63 @@ def rst(descs, args, pads):
     return '\n'.join(out) + '\n'
 
 
+def c_file(descs, args, pads, digest):
+    out = ['/*',
+           ' * %s board nets (e200 fork; not an upstream QEMU file)'
+           % args.board,
+           ' *',
+           ' * Generated by plans/tools/devkit_nets.py from',
+           ' * %s; do not edit.' % args.nets,
+           ' *',
+           ' * SPDX-License-' 'Identifier: GPL-2.0-or-later',
+           ' */', '',
+           '#define %s_NETS_HASH "%s"' % (args.prefix.upper(), digest)]
+    for rev, desc in descs:
+        out.append('')
+        out += c_rev(desc, args, rev, pads)
+    return '\n'.join(out) + '\n'
+
+
+def sources(rows, args):
+    """The schematic of each revision: its revision row, else --source."""
+    out = dict(args.source)
+    seen = {}
+    for r in rows:
+        if r['record'] != 'revision':
+            continue
+        for rev in r['revs']:
+            if rev in seen:
+                die('%s: revision %s already at %s' % (r['where'], rev,
+                                                       seen[rev]))
+            seen[rev] = r['where']
+            text = '%s Rev. %s (%s)' % (r['name'], rev, r['attrs']['date'])
+            if rev in args.source and args.source[rev] != text:
+                die('%s: --source %s=%s, the netlist says %s' % (
+                    r['where'], rev, args.source[rev], text))
+            out[rev] = text
+    return out
+
+
+def emit(path, text, check):
+    if not check:
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(text)
+        return True
+    try:
+        with open(path, encoding='utf-8') as f:
+            old = f.read()
+    except OSError as e:
+        print('devkit_nets.py: %s: %s' % (path, e.strerror),
+              file=sys.stderr)
+        return False
+    if old != text:
+        print('devkit_nets.py: %s is not what %s generates' % (path,
+                                                              sys.argv[1]),
+              file=sys.stderr)
+        return False
+    return True
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     ap.add_argument('nets', help='the board netlist TSV')
@@ -384,37 +709,32 @@ def main():
     ap.add_argument('--board', required=True, help='board name for output')
     ap.add_argument('--prefix', required=True, help='C name prefix')
     ap.add_argument('--source', action='append', default=[],
-                    metavar='REV=TEXT', help='schematic of a revision')
+                    metavar='REV=TEXT', help='schematic of a revision '
+                    'without a "revision" row')
     ap.add_argument('--c', help='write the C board descriptions here')
     ap.add_argument('--rst', help='write the pin map here')
+    ap.add_argument('--check', action='store_true',
+                    help='compare --c and --rst with what would be '
+                    'written, and fail on any difference')
     args = ap.parse_args()
     args.source = dict(s.split('=', 1) for s in args.source)
 
     rows = read_nets(args.nets)
     pads = read_pinmux(args.pinmux, args.package)
     revs = sorted({rev for r in rows for rev in r['revs']})
+    args.source = sources(rows, args)
+    for rev in revs:
+        if rev not in args.source:
+            die('rev %s: no "revision" row and no --source %s=' % (rev,
+                                                                   rev))
     descs = [(rev, check_rev(rows, rev, pads)) for rev in revs]
     with open(args.nets, 'rb') as f:
         digest = hashlib.sha256(f.read()).hexdigest()[:16]
+    ok = True
     if args.c:
-        out = ['/*',
-               ' * %s board nets (e200 fork; not an upstream QEMU file)'
-               % args.board,
-               ' *',
-               ' * Generated by plans/tools/devkit_nets.py from',
-               ' * %s; do not edit.' % args.nets,
-               ' *',
-               ' * SPDX-License-' 'Identifier: GPL-2.0-or-later',
-               ' */', '',
-               '#define %s_NETS_HASH "%s"' % (args.prefix.upper(), digest)]
-        for rev, desc in descs:
-            out.append('')
-            out += c_rev(desc, args, rev, pads)
-        with open(args.c, 'w', encoding='utf-8') as f:
-            f.write('\n'.join(out) + '\n')
+        ok &= emit(args.c, c_file(descs, args, pads, digest), args.check)
     if args.rst:
-        with open(args.rst, 'w', encoding='utf-8') as f:
-            f.write(rst(descs, args, pads))
+        ok &= emit(args.rst, rst(descs, args, pads), args.check)
     for rev, desc in descs:
         signal = [r for p in desc['conns'].values() for r in p.values()
                   if r['attrs']['role'] == 'signal']
@@ -423,6 +743,8 @@ def main():
               'the default jumpers; %d pads on nets; hash %s' % (
                   args.board, rev, sum(len(p) for p in desc['conns'].values()),
                   len(signal), to_pad, len(desc['pad_of']), digest))
+    if not ok:
+        sys.exit(1)
 
 
 if __name__ == '__main__':
