@@ -86,8 +86,8 @@ Purpose: SIL and HIL testing
 - Hardware in the loop (HIL): the same harness and the same tests run
   against the real DEVKIT-MPC5744P.
 
-Write-ups of the method live in docs/index.html, docs/sil.html and
-docs/blink6.html.
+Write-ups of the method live in docs/index.html, docs/sil.html (the
+qemu-sil landing page), docs/sil-lab.html and docs/blink6.html.
 
 AI-only fork, never upstream
 ----------------------------

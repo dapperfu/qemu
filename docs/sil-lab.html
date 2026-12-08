@@ -1,0 +1,1070 @@
+<!doctype html>
+<!--
+  Software-in-the-loop lab for the DEVKIT-MPC5744P.
+
+  e200 fork only (github.com/dapperfu/qemu, branch e200-vle-mpc5744p).
+  The product landing page for qemu-sil is sil.html; this file is the lab.
+  Written with AI assistance; under docs/devel/code-provenance.rst it must
+  never be submitted to upstream QEMU.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>e200 SIL lab</title>
+<style>
+  :root {
+    --bg: #fbfaf7;
+    --fg: #1d1d1b;
+    --muted: #5d5b56;
+    --rule: #d9d5cc;
+    --code-bg: #f1efe9;
+    --code-fg: #1d1d1b;
+    --accent: #2f5d8a;
+    --ok: #256b3a;
+    --warn: #8a5a12;
+    --warn-bg: #fbf3e2;
+    --tip-bg: #eef4fa;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #161614;
+      --fg: #e8e6e0;
+      --muted: #a09d95;
+      --rule: #3a3833;
+      --code-bg: #22211e;
+      --code-fg: #e8e6e0;
+      --accent: #8fb6dc;
+      --ok: #7fc596;
+      --warn: #e0b36b;
+      --warn-bg: #2a2516;
+      --tip-bg: #1b2330;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #161614;
+    --fg: #e8e6e0;
+    --muted: #a09d95;
+    --rule: #3a3833;
+    --code-bg: #22211e;
+    --code-fg: #e8e6e0;
+    --accent: #8fb6dc;
+    --ok: #7fc596;
+    --warn: #e0b36b;
+    --warn-bg: #2a2516;
+    --tip-bg: #1b2330;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font: 16px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main {
+    max-width: 960px;
+    margin: 0 auto;
+    padding: 24px 16px 80px;
+  }
+  h1 { font-size: 2rem; line-height: 1.2; margin: 0.4em 0 0.2em; }
+  h2 { font-size: 1.45rem; margin: 2.2em 0 0.5em; padding-top: 0.6em;
+       border-top: 1px solid var(--rule); }
+  h3 { font-size: 1.12rem; margin: 1.6em 0 0.4em; }
+  p, li, blockquote { max-width: 72ch; }
+  a { color: var(--accent); }
+  code {
+    font: 0.92em/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    background: var(--code-bg);
+    padding: 0.08em 0.3em;
+    border-radius: 3px;
+  }
+  pre {
+    position: relative;
+    background: var(--code-bg);
+    color: var(--code-fg);
+    padding: 14px 16px;
+    border-radius: 6px;
+    overflow-x: auto;
+    margin: 0.9em 0 1.2em;
+  }
+  pre code {
+    background: none;
+    padding: 0;
+    font-size: 0.88rem;
+    white-space: pre;
+  }
+  pre.output { border-left: 3px solid var(--muted); }
+  .copy {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    font: 0.75rem system-ui, sans-serif;
+    color: var(--muted);
+    background: var(--bg);
+    border: 1px solid var(--rule);
+    border-radius: 4px;
+    padding: 2px 8px;
+    cursor: pointer;
+  }
+  .copy:hover { color: var(--fg); }
+  .note, .warn, .check {
+    border-left: 4px solid var(--accent);
+    background: var(--tip-bg);
+    padding: 10px 14px;
+    margin: 1.1em 0;
+    border-radius: 0 6px 6px 0;
+    max-width: 72ch;
+  }
+  .warn { border-color: var(--warn); background: var(--warn-bg); }
+  .check { border-color: var(--ok); }
+  table {
+    border-collapse: collapse;
+    width: 100%;
+    margin: 1em 0 1.4em;
+    font-size: 0.93rem;
+    display: block;
+    overflow-x: auto;
+  }
+  th, td {
+    text-align: left;
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--rule);
+    vertical-align: top;
+  }
+  th { font-weight: 650; }
+  .lede { font-size: 1.08rem; color: var(--muted); max-width: 70ch; }
+  .meta { color: var(--muted); font-size: 0.9rem; }
+  .figure { margin: 1.4em 0; }
+  .figure svg { width: 100%; height: auto; display: block; color: var(--fg); }
+  .figure figcaption { color: var(--muted); font-size: 0.88rem; margin-top: 4px; }
+  .toc { font-size: 0.95rem; }
+  .toc ol { padding-left: 1.2em; }
+  .tag {
+    font: 0.72rem system-ui, sans-serif;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+  }
+  blockquote {
+    margin: 1em 0;
+    padding: 4px 16px;
+    border-left: 3px solid var(--rule);
+    color: var(--muted);
+  }
+  @media (max-width: 600px) {
+    body { font-size: 15px; }
+    h1 { font-size: 1.6rem; }
+  }
+</style>
+</head>
+<body>
+<main>
+
+<p class="tag">e200 fork &middot; not an upstream QEMU document</p>
+<p class="meta"><a href="sil.html">qemu-sil landing page</a> · lab exercises below</p>
+<h1>Software-in-the-loop testing of an MPC5744P program</h1>
+<p class="lede">
+  This lab runs a real FreeRTOS program for the NXP DEVKIT-MPC5744P in an
+  emulator, reads its LED pins from outside, and checks the timing of what
+  it does, first in real time and then one step at a time. The same method
+  works for a board on the bench, a plant model written in Python, or a
+  test rig in a company.
+</p>
+<p class="meta">
+  Audience: ME586 Microcontrollers students, and engineers who need to
+  prove embedded behaviour without hardware in the loop. Allow two to three
+  hours, most of it the first build of QEMU.
+</p>
+
+<nav class="toc">
+  <ol>
+    <li><a href="#claim">What we are going to prove</a></li>
+    <li><a href="#background">Background: the board, the program, the clock</a></li>
+    <li><a href="#setup">Setup</a></li>
+    <li><a href="#exercise-1">Exercise 1: the board as the emulator sees it</a></li>
+    <li><a href="#exercise-2">Exercise 2: stepped time, LEDs probed through the bridge</a></li>
+    <li><a href="#exercise-3">Exercise 3: real time, the same LEDs</a></li>
+    <li><a href="#exercise-4">Exercise 4: the automated check</a></li>
+    <li><a href="#exercise-5">Exercise 5: proving the code is pushed</a></li>
+    <li><a href="#limits">What this does and does not prove</a></li>
+    <li><a href="#breakout">Breakout: how this fork differs from mainline QEMU</a></li>
+    <li><a href="#industry">Notes for engineers adopting this method</a></li>
+  </ol>
+</nav>
+
+<h2 id="claim">1. What we are going to prove</h2>
+<p>The claim to test is:</p>
+<blockquote>
+  The FreeRTOS example runs on the emulator, and its three LEDs toggle at
+  250, 500 and 1000 ms, both in real time and when stepped.
+</blockquote>
+<p>
+  A claim like that has four parts, and each needs its own evidence. Keep
+  them apart when you write up your own results.
+</p>
+<table>
+  <thead>
+    <tr><th>Part</th><th>What counts as evidence</th><th>Exercises</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>The program runs</td>
+      <td>The LED pins change on the right pads, from a program that the
+          emulator loaded and started.</td>
+      <td>1, 2</td>
+    </tr>
+    <tr>
+      <td>Stepped timing is exact</td>
+      <td>Each LED changes at its period to within 50 &micro;s, and each
+          100 ms step ends at the time asked for, to the nanosecond.</td>
+      <td>2, 4</td>
+    </tr>
+    <tr>
+      <td>Real-time timing tracks the host</td>
+      <td>Each LED changes at its period to within 10%, and virtual time
+          keeps pace with the host clock.</td>
+      <td>3, 4</td>
+    </tr>
+    <tr>
+      <td>The code is in the repository</td>
+      <td>The commits are on the branch and the branch is on the remote.</td>
+      <td>5</td>
+    </tr>
+  </tbody>
+</table>
+
+<div class="note">
+  <strong>Read this before you start.</strong> The emulator is a model. A
+  passing run shows that the model and the program agree about pins and
+  time. It does not show that the silicon agrees. Section 9 lists where the
+  model still rests on an assumption.
+</div>
+
+<h2 id="background">2. Background: the board, the program, the clock</h2>
+
+<h3>The board</h3>
+<p>
+  The DEVKIT-MPC5744P is an evaluation board for the NXP MPC5744P, a
+  microcontroller with an e200z4 Power Architecture core. The core runs
+  <em>VLE</em> (variable-length encoding) code, in which instructions are
+  16 or 32 bits long, so the toolchain must place them correctly. The chip
+  has the usual peripherals for this lab: a system integration unit for
+  pins (SIUL2), a periodic interval timer (PIT), an interrupt controller
+  (INTC), an ADC and serial ports and CAN controllers.
+</p>
+<p>
+  The board has an RGB LED on three pads: PC11 (red), PC12 (green) and
+  PC13 (blue). Each LED is lit when its pad is driven <strong>low</strong>.
+  Two push buttons (SW1 on PF12, SW2 on PF13) and a potentiometer on ADC
+  channel 6 are also fitted.
+</p>
+
+<h3>The program</h3>
+<p>
+  <code>Hello_World_FreeRTOS</code> is in the DEVKIT examples repository.
+  It starts three FreeRTOS tasks at one priority. Each task toggles one LED
+  and then sleeps:
+</p>
+<table>
+  <thead><tr><th>Task</th><th>LED</th><th>Changes every</th><th>Blinks at</th></tr></thead>
+  <tbody>
+    <tr><td><code>red_task</code></td><td>red, PC11</td><td>1000 ms</td><td>0.5 Hz</td></tr>
+    <tr><td><code>green_task</code></td><td>green, PC12</td><td>500 ms</td><td>1 Hz</td></tr>
+    <tr><td><code>blue_task</code></td><td>blue, PC13</td><td>250 ms</td><td>2 Hz</td></tr>
+  </tbody>
+</table>
+<p>
+  A "change" is one edge of an LED. One blink (on, then off) is two changes,
+  so the periods in the table are the times between edges.
+</p>
+
+<h3>The clock</h3>
+<p>
+  FreeRTOS wakes tasks from a tick. The example sets
+  <code>configTICK_RATE_HZ</code> to 1000, so the tick is 1 ms. The tick
+  comes from PIT channel 0, which is clocked from a 40 MHz reference
+  (<code>configPIT_CLOCK_HZ</code>), while the core runs at 160 MHz. Every
+  task period is a whole number of ticks: 250, 500 and 1000 ticks.
+</p>
+
+<figure class="figure">
+  <svg viewBox="0 0 760 250" role="img" aria-label="Timeline of the three LEDs over one second">
+    <g font-family="system-ui, sans-serif" font-size="13" fill="currentColor">
+      <text x="8" y="44">red</text>
+      <polyline points="60,40 60,22 360,22 360,40" fill="none" stroke="currentColor"/>
+      <text x="8" y="104">green</text>
+      <polyline points="60,100 60,82 310,82 310,100 560,100 560,82 610,82" fill="none" stroke="currentColor" opacity="0.6"/>
+      <text x="8" y="164">blue</text>
+      <polyline points="60,160 60,142 185,142 185,160 310,160 310,142 435,142 435,160 560,160 560,142 685,142" fill="none" stroke="currentColor" opacity="0.6"/>
+      <line x1="60" y1="200" x2="740" y2="200" stroke="currentColor" opacity="0.4"/>
+      <line x1="185" y1="196" x2="185" y2="204" stroke="currentColor"/>
+      <line x1="310" y1="196" x2="310" y2="204" stroke="currentColor"/>
+      <line x1="435" y1="196" x2="435" y2="204" stroke="currentColor"/>
+      <line x1="560" y1="196" x2="560" y2="204" stroke="currentColor"/>
+      <line x1="685" y1="196" x2="685" y2="204" stroke="currentColor"/>
+      <text x="56" y="222">0 ms</text>
+      <text x="172" y="222">250</text>
+      <text x="297" y="222">500</text>
+      <text x="422" y="222">750</text>
+      <text x="547" y="222">1000 ms</text>
+    </g>
+  </svg>
+  <figcaption>Illustrative: the edges of the three LEDs in the first second.
+    The steps are the changes that the exercises measure. Each LED's first
+    edge comes when its task first runs, so the periods are measured from the
+    second edge on.</figcaption>
+</figure>
+
+<h2 id="setup">3. Setup</h2>
+
+<h3>3.1 Tools</h3>
+<ul>
+  <li>A Linux host, Git, a C compiler and <code>make</code>. The lab was
+      run with GCC 13 and 16 hardware threads.</li>
+  <li>Python 3.10 or newer. The harness uses only the standard library.</li>
+  <li>The e200 LLVM toolchain, only if you rebuild the firmware (section 3.4).
+      Its default install prefix is <code>/opt/e200-toolchain</code>.</li>
+</ul>
+
+<h3>3.2 Get the fork and build QEMU</h3>
+<p>Clone the fork, switch to the working branch and build the PowerPC system emulator:</p>
+<pre><code>export QEMU_SRC="$HOME/qemu"
+git clone https://github.com/dapperfu/qemu.git "$QEMU_SRC"
+cd "$QEMU_SRC"
+git checkout e200-vle-mpc5744p
+mkdir -p build-e200-release && cd build-e200-release
+../configure --target-list=ppc-softmmu --disable-debug-tcg
+make -j"$(nproc)"
+export QEMU="$QEMU_SRC/build-e200-release/qemu-system-ppc"
+"$QEMU" --version</code></pre>
+<p>
+  The build takes a few minutes on a modern machine. <code>--disable-debug-tcg</code>
+  makes the emulator fast enough for real-time runs; use the
+  <code>build-e200</code> directory with <code>--enable-debug-tcg</code> only
+  when you are debugging QEMU itself.
+</p>
+
+<h3>3.3 Check the fork's own tests (optional, recommended)</h3>
+<pre><code>cd "$QEMU_SRC/build-e200-release"
+make check-qtest-ppc</code></pre>
+<pre class="output"><code>Ok:                26
+Fail:              0
+Skipped:           2</code></pre>
+<p>
+  The two skipped tests are the same as in mainline QEMU for this build.
+  Any <code>Fail</code> line means the build is not the one this lab expects.
+</p>
+
+<h3>3.4 The firmware image</h3>
+<p>
+  The lab needs <code>Hello_World_FreeRTOS.elf</code>, built from the
+  <code>examples/basics/Hello_World_FreeRTOS</code> directory of the DEVKIT
+  examples repository. Two routes:
+</p>
+<ol>
+  <li><strong>Use a built image.</strong> Your instructor gives you one, or you
+      copy the ELF that the examples build produced. Put it at the path below.</li>
+  <li><strong>Build it.</strong> The example links against the EWL C library in
+      <code>third_party/e200_ewl2</code>. Initialise that submodule first:
+<pre><code>export EXAMPLES="$HOME/DEVKIT-MPC5744P-Examples"
+export E200_LLVM=/opt/e200-toolchain
+cd "$EXAMPLES"
+git submodule update --init third_party/e200_ewl2
+cd examples/basics/Hello_World_FreeRTOS
+make LLVM_TOOLCHAIN_DIR="$E200_LLVM"</code></pre>
+      <div class="warn">
+        <strong>Known gap.</strong> In the checkout used for this lab the link
+        failed: the EWL tree has the <code>.specs</code> files but not the
+        <code>lib/e200z4/fp/libc99.a</code>, <code>libm.a</code> and
+        <code>librt.a</code> that the example links against. The image used
+        for the lab was built in the examples repository, and I could not
+        rebuild the EWL libraries here. Build EWL for the e200z4 floating-point
+        variant first, or use route 1.
+      </div>
+  </li>
+</ol>
+<p>Whichever route you take, put the ELF where the exercises expect it:</p>
+<pre><code>export LAB="$HOME/sil-lab"
+export IMG="$LAB/Hello_World_FreeRTOS.elf"
+mkdir -p "$LAB"
+cp /path/to/Hello_World_FreeRTOS.elf "$IMG"
+file "$IMG"</code></pre>
+<p>
+  <code>file</code> should say <em>ELF 32-bit MSB executable, PowerPC</em>.
+  Big-endian is correct: the e200 is a big-endian core.
+</p>
+
+<h3>3.5 The bridge: one helper for the exercises</h3>
+<p>
+  The exercises start QEMU and talk to it through a Unix socket. Put these
+  definitions in your shell (or paste them at the start of each session):
+</p>
+<pre><code>export SIL="$LAB/sil.sock"
+export SIL_CLI="$QEMU_SRC/scripts/e200_sil.py"
+
+# Start the board with its SIL bridge. $1 is "stepped" or "realtime".
+start_board() {
+  rm -f "$SIL"
+  if [ "$1" = stepped ]; then
+    clock="-icount shift=4,sleep=off -S"
+  else
+    clock=""
+  fi
+  "$QEMU" -M devkit-mpc5744p,sil=sil \
+    -chardev socket,id=sil,path="$SIL",server=on,wait=off \
+    -display none -monitor none -serial none \
+    $clock -kernel "$IMG" &
+  QPID=$!
+}
+
+stop_board() {
+  kill "$QPID" 2>/dev/null
+  wait "$QPID" 2>/dev/null
+}</code></pre>
+<p>
+  <code>-icount shift=4,sleep=off</code> makes virtual time count executed
+  instructions: each instruction is 2<sup>4</sup> = 16 ns. <code>-S</code>
+  holds the core until the harness starts time. Real-time runs use neither.
+</p>
+
+<h2 id="exercise-1">4. Exercise 1: the board as the emulator sees it</h2>
+<p>
+  Start the board in stepped mode, list the pins that have a board name,
+  read two of them, and stop it.
+</p>
+<pre><code>start_board stepped
+"$SIL_CLI" --socket "$SIL" pins
+"$SIL_CLI" --socket "$SIL" read led-red
+"$SIL_CLI" --socket "$SIL" read sw1
+stop_board</code></pre>
+<pre class="output"><code>PC11   led-red    1
+PC12   led-green  1
+PC13   led-blue   1
+PF12   sw1        0
+PF13   sw2        0</code></pre>
+<p>
+  Read the levels, not the LEDs. A level of <code>1</code> on PC11 means the
+  pad is high and the red LED is <em>off</em>. The firmware has not run
+  yet, so the pads show the board's idle levels. Buttons read <code>0</code>
+  until pressed.
+</p>
+<div class="check">
+  <strong>Check:</strong> <code>led-red</code> reads 1 before any time has
+  passed. If it reads 0, the image is not the one you think, or the
+  <code>-S</code> flag is missing.
+</div>
+
+<h2 id="exercise-2">5. Exercise 2: stepped time, LEDs probed through the bridge</h2>
+<p>
+  Stepped mode is the one that proves timing. Virtual time moves only when
+  the harness asks it to, so the same steps give the same events every run.
+  Advance the board 600 ms and watch every pad change:
+</p>
+<pre><code>start_board stepped
+"$SIL_CLI" --socket "$SIL" step 600ms
+stop_board</code></pre>
+<p>Expected output (your numbers should match to the nanosecond):</p>
+<pre class="output"><code>      1.351344 ms  led-blue   0
+      1.357936 ms  led-red    0
+      1.364704 ms  led-green  0
+    251.356496 ms  led-blue   1
+    501.358048 ms  led-green  1
+    501.365168 ms  led-blue   0
+    600.000000 ms  stopped</code></pre>
+<p>
+  Read it line by line. At about 1.35 ms each task runs for the first time
+  and drives its LED low (lit). At 251.36 ms the blue LED goes high. At
+  501.36 ms green goes high and blue goes low. The last line is the step
+  ending exactly at the 600 ms asked for.
+</p>
+
+<h3>5.1 Prove it repeats</h3>
+<p>
+  Run the same 4.2 s step twice and compare the outputs. A deterministic
+  model must give identical files. The step is 4.2 s so that every LED has
+  several edges to measure; the automated check uses the same length.
+</p>
+<pre><code>run_stepped() {   # $1 is the file for the output
+  start_board stepped
+  "$SIL_CLI" --socket "$SIL" step 4200ms &gt; "$1"
+  stop_board
+}
+
+run_stepped "$LAB/stepped-1.txt"
+run_stepped "$LAB/stepped-2.txt"
+diff "$LAB/stepped-1.txt" "$LAB/stepped-2.txt" &amp;&amp; echo "identical"</code></pre>
+<pre class="output"><code>identical</code></pre>
+
+<h3>5.2 Measure the periods</h3>
+<p>
+  This script reads the output and prints the gaps between successive edges
+  of each LED. The first edge of each LED is skipped, because it comes when
+  the task first runs and not on a tick.
+</p>
+<pre><code>python3 -I - "$LAB/stepped-1.txt" &lt;&lt;'EOF'
+import collections
+import sys
+
+edges = collections.defaultdict(list)
+for line in open(sys.argv[1]):
+    parts = line.split()
+    # time, "ms", the LED name, the level
+    if len(parts) == 4 and parts[1] == 'ms' and parts[2].startswith('led-'):
+        edges[parts[2]].append(float(parts[0]))
+for led, at in sorted(edges.items()):
+    gaps = sorted({round(b - a, 6) for a, b in zip(at[1:], at[2:])})
+    print(f"{led:10s} edges={len(at):3d}  gaps (ms)={gaps}")
+EOF</code></pre>
+<p>
+  On a 4.2 s step, measured on this lab's host, each LED has the gaps below.
+  Your numbers should be within a few tens of microseconds of these:
+</p>
+<pre class="output"><code>led-blue   edges= 17  gaps (ms)=[249.98304, 249.991328, 250.008672, 250.01696]
+led-green  edges=  9  gaps (ms)=[499.991616, 500.008384]
+led-red    edges=  5  gaps (ms)=[1000.0]</code></pre>
+<p>
+  The gaps are not all identical, because a task wakes at the first tick
+  after its delay expires, and the scheduler's order within a tick moves the
+  LED's edge by a few microseconds. The automated check in section 7 accepts
+  a gap up to 50 &micro;s from its period. Anything further off is a failure,
+  and your write-up should say so.
+</p>
+
+<h2 id="exercise-3">6. Exercise 3: real time, the same LEDs</h2>
+<p>
+  Real-time mode lets the board run on its own while the harness reads the
+  pins as they change. Nothing is paused and nothing is stepped. This is
+  how you would watch a real board from a test rig, with QEMU as the board.
+</p>
+<pre><code>start_board realtime
+"$SIL_CLI" --socket "$SIL" watch --seconds 5 | tee "$LAB/realtime.txt"
+stop_board</code></pre>
+<p>
+  <code>watch</code> prints each pin change with the virtual time it happened
+  at. Here is what an idle host gave when this lab was written: the blue LED
+  changed every 249.9 to 251.9 ms, green every 499.96 to 502.0 ms, and red
+  every 999.99 to 1000.96 ms.
+</p>
+<p>Measure your own run with the same script as section 5.2, pointed at the real-time file:</p>
+<pre><code>python3 -I - "$LAB/realtime.txt" &lt;&lt;'EOF'
+import collections
+import sys
+
+edges = collections.defaultdict(list)
+for line in open(sys.argv[1]):
+    parts = line.split()
+    if len(parts) == 4 and parts[1] == 'ms' and parts[2].startswith('led-'):
+        edges[parts[2]].append(float(parts[0]))
+for led, at in sorted(edges.items()):
+    gaps = [round(b - a, 3) for a, b in zip(at[1:], at[2:])]
+    print(f"{led:10s} gaps (ms)={gaps}")
+EOF</code></pre>
+
+<div class="warn">
+  <strong>Real time depends on the host being quiet.</strong> The emulator
+  takes its time from the host clock, so a busy machine makes its gaps
+  wrong, even though the program is right. This lab was written on a
+  16-thread host, and the real-time results depended on its load:
+  <ul>
+    <li>Quiet host, when the real-time test passed: blue 249.9 to 251.9 ms,
+        green 499.96 to 502.0 ms, red 999.99 to 1000.96 ms.</li>
+    <li>Load average about 20, with several compiler jobs running: red gaps of
+        1019 to 1474 ms. The real-time test failed.</li>
+    <li>Load average about 40, the same afternoon: blue gaps of 257 to 364 ms,
+        green 602 to 721 ms, red 1338 ms. The real-time test failed.</li>
+  </ul>
+  <p>
+    Look at <code>uptime</code> before you measure, and write the load into
+    your report next to the numbers. Run real-time checks on an idle machine,
+    and for automated tests prefer the stepped mode of section 5, which does
+    not depend on load at all.
+  </p>
+</div>
+
+<h2 id="exercise-4">7. Exercise 4: the automated check</h2>
+<p>
+  The fork's test directory runs both modes and reports pass or fail. It
+  needs the image and the QEMU you built:
+</p>
+<pre><code>cd "$QEMU_SRC"
+make -C tests/e200 check-freertos FREERTOS_IMAGE="$IMG" QEMU="$QEMU"</code></pre>
+<pre class="output"><code>PASS freertos_leds stepped
+PASS freertos_leds realtime     # on a quiet host; see section 6</code></pre>
+<div class="warn">
+  <strong>Expect the real-time line to fail on a busy host.</strong> A
+  <code>FAIL freertos_leds realtime</code> with the stepped line passing is
+  the load effect of section 6, not a broken model. Report it as that: the
+  stepped result is the regression evidence, and the real-time result needs
+  a quiet host to mean anything.
+</div>
+<p>
+  The stepped test checks, in order: <code>-icount</code> is on; forty-two
+  100 ms steps each end on the nanosecond asked; <code>read_gpio</code>
+  agrees with the edges reported after every step; each LED changes on its
+  period to within 50 &micro;s. The real-time test checks that each LED's gaps
+  are within 10% of its period and that virtual time keeps within 10% of the
+  host's elapsed time.
+</p>
+<p>
+  If <code>freertos_leds realtime</code> fails, look at <code>uptime</code>
+  before anything else. The log is in
+  <code>tests/e200/build/freertos_leds-realtime.log</code>. A fail on a busy
+  host is a measurement problem, not a model failure, and section 6 explains
+  why. A fail in the stepped test is a real failure.
+</p>
+<p>
+  The image path is required. Without <code>FREERTOS_IMAGE</code> the target
+  prints <code>SKIP</code> and passes, which is deliberate: the image is not
+  in the fork.
+</p>
+
+<h3>7.1 Reading the code, not only the output</h3>
+<p>
+  The test is a Python file you can read and change:
+  <code>tests/e200/freertos_leds.py</code>. The periods are in one table,
+  and the tolerances are two constants:
+</p>
+<pre><code>grep -n 'PERIOD_MS\|SLACK_NS' "$QEMU_SRC/tests/e200/freertos_leds.py"</code></pre>
+
+<h2 id="exercise-5">8. Exercise 5: proving the code is pushed</h2>
+<p>
+  "Committed and pushed" is a claim about the repository, so check the
+  repository. These commands show what the branch on the remote holds:
+</p>
+<pre><code>cd "$QEMU_SRC"
+git fetch origin
+git status -sb
+git log --oneline origin/e200-vle-mpc5744p -6</code></pre>
+<p>
+  At the time of writing, the last four commits of the FreeRTOS work were:
+</p>
+<pre class="output"><code>c9065f4be7 tests/e200: Check the FreeRTOS LED example on the bridge
+5cc3962398 hw/misc/e200_sil: Stop the machine with the CPUs paused, add read_gpio
+2930704def hw/timer/mpc5744p_pit: Keep the reload period when the tick is late
+999ab5e5c7 system: Do not warp the clock over a stop that is pending</code></pre>
+<p>
+  Each line is a commit on the remote branch. <code>git status -sb</code>
+  should show no <code>ahead</code> count and no modified tracked files. If
+  it shows <code>ahead 1</code>, the branch on your machine has a commit the
+  remote does not have yet, and "pushed" is not yet true.
+</p>
+<p>To see what one commit changed, and check it is the one you think:</p>
+<pre><code>git show --stat c9065f4be7</code></pre>
+<p>
+  Write the commit hashes into your report, not only the branch name. A
+  branch moves; a hash does not.
+</p>
+
+<h2 id="limits">9. What this does and does not prove</h2>
+<p>
+  State these limits in any report that uses this method. They are the
+  difference between a model result and a hardware result.
+</p>
+<table>
+  <thead><tr><th>Area</th><th>What the model assumes</th><th>What would check it</th></tr></thead>
+  <tbody>
+    <tr>
+      <td>Pad reset state</td>
+      <td>Pads start with the reset values of the reference manual, MPC5744PRM
+          (<code>MSCR_RESET</code> in <code>hw/gpio/mpc5744p_siul2.c</code>).
+          The board's own reset value is not measured.</td>
+      <td>Read <code>MSCR</code> on the board after reset with a debugger.</td>
+    </tr>
+    <tr>
+      <td>PIT clock</td>
+      <td>Fixed at 40 MHz, as the example's configuration says. The clock
+          module (MC_CGM) is not modelled.</td>
+      <td>Measure the tick on the board with a scope on an LED.</td>
+    </tr>
+    <tr>
+      <td>Analog reference</td>
+      <td>3300 mV, the <code>adc-vref-mv</code> default. The board may run the
+          converter from 3.3 V or 5 V.</td>
+      <td>Apply a known voltage to the potentiometer's input and read the
+          result on the board.</td>
+    </tr>
+    <tr>
+      <td>ADC conversion time</td>
+      <td>An estimate: sampling time plus 60 ADC clocks.</td>
+      <td>Time one conversion on the board.</td>
+    </tr>
+    <tr>
+      <td>Pin electrical behaviour</td>
+      <td>Pins are logic levels. No loading, slew rate, drive strength, or
+          voltage thresholds.</td>
+      <td>A scope and a load on each pad.</td>
+    </tr>
+    <tr>
+      <td>Pin interrupts</td>
+      <td>Modelled, but this firmware uses no pad interrupt, so the lab does
+          not exercise them.</td>
+      <td>A pad-interrupt example.</td>
+    </tr>
+    <tr>
+      <td>Real-time timing</td>
+      <td>Tracks the host clock on a quiet host only (section 6).</td>
+      <td>Stepped mode for test suites; real time on a dedicated runner.</td>
+    </tr>
+    <tr>
+      <td>Core and VLE</td>
+      <td>The e200z4251n3 VLE decoder is hand-written and checked against the
+          example programs. It is not checked against every VLE instruction.</td>
+      <td>An instruction-by-instruction test suite against the core manual.</td>
+    </tr>
+  </tbody>
+</table>
+<p>
+  What the lab does show: the firmware, as built, sets up its three LED pads
+  and its timer, toggles the LEDs at the periods the source asks for, and
+  the bridge reports each change with the virtual time it happened at. That
+  is a statement about the program and the model together.
+</p>
+
+<h2 id="breakout">10. Breakout: how this fork differs from mainline QEMU</h2>
+<p>
+  This fork is a branch of QEMU with an MPC5744P board added. Mainline QEMU,
+  the project's <code>master</code> branch, has no such board, so a student
+  who knows QEMU from elsewhere should read this section before the code.
+</p>
+
+<h3>10.1 What is different</h3>
+<table>
+  <thead><tr><th>Area</th><th>Mainline QEMU (<code>master</code>)</th><th>This fork (<code>e200-vle-mpc5744p</code>)</th></tr></thead>
+  <tbody>
+    <tr>
+      <td>e200 CPUs</td>
+      <td>An <code>e200</code> name that is a placeholder aliased to
+          <code>e200z6</code> in <code>target/ppc/cpu-models.c</code>.</td>
+      <td><code>e200z446n3</code>, <code>e200z760n3</code> and
+          <code>e200z4251n3</code>, set up in <code>target/ppc/cpu_init.c</code>.</td>
+    </tr>
+    <tr>
+      <td>VLE</td>
+      <td>Not implemented for these cores.</td>
+      <td>A hand-written VLE decoder, <code>target/ppc/translate/vle-impl.c.inc</code>,
+          for the cores that run VLE only.</td>
+    </tr>
+    <tr>
+      <td>MPC5744P system-on-chip</td>
+      <td>None.</td>
+      <td><code>hw/ppc/mpc5744p_soc.c</code>, with its memory map and boot search.</td>
+    </tr>
+    <tr>
+      <td>Board</td>
+      <td>None.</td>
+      <td><code>hw/ppc/devkit_mpc5744p.c</code>: the DEVKIT, with its LEDs, buttons,
+          potentiometer and serial and CAN connections.</td>
+    </tr>
+    <tr>
+      <td>Peripherals</td>
+      <td>None for this chip.</td>
+      <td>SIUL2 (<code>hw/gpio/</code>), INTC (<code>hw/intc/</code>), PIT
+          (<code>hw/timer/</code>), SWT (<code>hw/watchdog/</code>), SSCM
+          (<code>hw/misc/</code>), LINFlexD (<code>hw/char/</code>), FlexCAN
+          (<code>hw/net/can/</code>), ADC (<code>hw/adc/</code>).</td>
+    </tr>
+    <tr>
+      <td>Host interface to pins</td>
+      <td>QMP and qtest. Neither is a stream of pin changes for a test tool.</td>
+      <td>The SIL bridge (<code>hw/misc/e200_sil.c</code>): a chardev carrying a
+          versioned JSON-lines protocol, specified in
+          <a href="system/ppc/e200-sil.rst"><code>docs/system/ppc/e200-sil.rst</code></a>.</td>
+    </tr>
+    <tr>
+      <td>Stepping time</td>
+      <td>Icount and the qtest clock.</td>
+      <td>Fixes to icount, the PIT and the CPU stop, for exact steps (section 10.3).</td>
+    </tr>
+    <tr>
+      <td>Provenance</td>
+      <td>Upstream does not accept AI-generated contributions
+          (<code>docs/devel/code-provenance.rst</code>).</td>
+      <td>AI-written and kept in this fork. Nothing here is offered upstream.</td>
+    </tr>
+  </tbody>
+</table>
+
+<h3>10.2 Changes to shared QEMU code</h3>
+<p>
+  Most of the fork lives in new files, which do not affect mainline. A few
+  changes are to shared code, and those are the ones that make a later merge
+  from upstream hard:
+</p>
+<ul>
+  <li><code>accel/tcg/icount-common.c</code>: the icount warp does not run
+      while a stop is pending.</li>
+  <li><code>system/runstate.c</code> and <code>include/system/runstate.h</code>:
+      <code>qemu_vmstop_pending()</code>, the check that the warp uses.</li>
+  <li><code>target/ppc/</code>: the VLE decoder, the three e200 CPU models and
+      changes to the shared translator and MMU code for them.</li>
+  <li>Build files: <code>hw/ppc/Kconfig</code>, <code>hw/misc/meson.build</code>,
+      and the qtest list.</li>
+</ul>
+<p>
+  The fork's plan, <code>plans/qemu-mpc5744p.md</code>, records each of
+  these decisions and why it was made.
+</p>
+
+<h3>10.3 How an MCU pin maps to virtual hardware</h3>
+<p>
+  This is the part to read carefully. A pin on the MPC5744P is not one
+  object in QEMU. The model keeps four things apart, and the bridge sees
+  only one of them.
+</p>
+
+<figure class="figure">
+  <svg viewBox="0 0 800 330" role="img" aria-label="Path of an LED pin from the firmware to the bridge and back">
+    <defs>
+      <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0,0 L10,5 L0,10 z" fill="currentColor"/>
+      </marker>
+    </defs>
+    <g font-family="system-ui, sans-serif" font-size="13" fill="currentColor" stroke="currentColor">
+      <rect x="10" y="20" width="170" height="60" rx="6" fill="none"/>
+      <text x="95" y="45" text-anchor="middle" stroke="none">Firmware</text>
+      <text x="95" y="63" text-anchor="middle" stroke="none" font-size="11">writes GPDO[43], MSCR[43]</text>
+
+      <rect x="230" y="20" width="200" height="60" rx="6" fill="none"/>
+      <text x="330" y="45" text-anchor="middle" stroke="none">SIUL2 pad 43 (PC11)</text>
+      <text x="330" y="63" text-anchor="middle" stroke="none" font-size="11">resolves the pad level</text>
+
+      <rect x="500" y="20" width="280" height="60" rx="6" fill="none"/>
+      <text x="640" y="45" text-anchor="middle" stroke="none">pad-out line</text>
+      <text x="640" y="63" text-anchor="middle" stroke="none" font-size="11">the level the chip presents</text>
+
+      <rect x="230" y="150" width="200" height="60" rx="6" fill="none"/>
+      <text x="330" y="175" text-anchor="middle" stroke="none">SIL bridge: pin PC11</text>
+      <text x="330" y="193" text-anchor="middle" stroke="none" font-size="11">net led-red, reported to the harness</text>
+
+      <rect x="500" y="150" width="280" height="60" rx="6" fill="none"/>
+      <text x="640" y="175" text-anchor="middle" stroke="none">LED model, red</text>
+      <text x="640" y="193" text-anchor="middle" stroke="none" font-size="11">lit while its input is low</text>
+
+      <rect x="10" y="240" width="170" height="60" rx="6" fill="none"/>
+      <text x="95" y="265" text-anchor="middle" stroke="none">Harness (Python)</text>
+      <text x="95" y="283" text-anchor="middle" stroke="none" font-size="11">over the socket</text>
+
+      <rect x="230" y="240" width="200" height="60" rx="6" fill="none"/>
+      <text x="330" y="265" text-anchor="middle" stroke="none">pad-in line</text>
+      <text x="330" y="283" text-anchor="middle" stroke="none" font-size="11">the board's level for the pad</text>
+    </g>
+    <g stroke="currentColor" fill="none" marker-end="url(#arr)">
+      <line x1="180" y1="50" x2="230" y2="50"/>
+      <line x1="430" y1="50" x2="500" y2="50"/>
+      <line x1="640" y1="80" x2="640" y2="150"/>
+      <line x1="430" y1="180" x2="500" y2="180"/>
+      <line x1="330" y1="240" x2="330" y2="210"/>
+      <line x1="180" y1="270" x2="230" y2="270" stroke-dasharray="4 3"/>
+    </g>
+    <g font-family="system-ui, sans-serif" font-size="11" fill="currentColor">
+      <text x="200" y="262" text-anchor="middle">socket</text>
+      <text x="446" y="172" text-anchor="middle">pad-out</text>
+    </g>
+  </svg>
+  <figcaption>The path of one pin, PC11, in the model. The firmware sets the pad,
+    SIUL2 resolves it, the pad-out line carries the result to the bridge, and the
+    bridge passes it to the LED and reports it to the harness. A harness level goes
+    the other way, into pad-in, and SIUL2 decides what the firmware sees.</figcaption>
+</figure>
+
+<h4>The pad is the unit</h4>
+<p>
+  Each pin is a <em>pad</em> with a number. The formula is in
+  <code>hw/gpio/mpc5744p_siul2.h</code>:
+</p>
+<pre><code>pad = (port - 'A') * 16 + n        e.g. PC11 -&gt; (2 * 16) + 11 = 43</code></pre>
+<p>
+  There are 155 pads, from PA0 (pad 0) to PJ10 (pad 154). Each pad has three
+  registers in the SIUL2 block at base <code>0xFFFC0000</code>, which the
+  firmware reads and writes:
+</p>
+<table>
+  <thead><tr><th>Pad</th><th>Name</th><th>MSCR (config)</th><th>GPDO (output)</th><th>GPDI (input)</th></tr></thead>
+  <tbody>
+    <tr><td>43</td><td>PC11, red LED</td><td><code>0xFFFC02EC</code></td><td><code>0xFFFC132B</code></td><td><code>0xFFFC152B</code></td></tr>
+    <tr><td>44</td><td>PC12, green LED</td><td><code>0xFFFC02F0</code></td><td><code>0xFFFC132C</code></td><td><code>0xFFFC152C</code></td></tr>
+    <tr><td>45</td><td>PC13, blue LED</td><td><code>0xFFFC02F4</code></td><td><code>0xFFFC132D</code></td><td><code>0xFFFC152D</code></td></tr>
+    <tr><td>92</td><td>PF12, SW1</td><td><code>0xFFFC03B0</code></td><td><code>0xFFFC135C</code></td><td><code>0xFFFC155C</code></td></tr>
+    <tr><td>93</td><td>PF13, SW2</td><td><code>0xFFFC03B4</code></td><td><code>0xFFFC135D</code></td><td><code>0xFFFC155D</code></td></tr>
+  </tbody>
+</table>
+<p>
+  The MSCR bits the lab uses are <code>OBE</code> (output buffer enable,
+  <code>0x02000000</code>) and <code>IBE</code> (input buffer enable,
+  <code>0x00080000</code>). The firmware sets <code>OBE</code> on the LED pads
+  and <code>IBE</code> on the buttons, as <code>led_init()</code> in
+  <code>main.c</code> does for the LEDs.
+</p>
+<p>
+  These addresses come from the register map of the reference manual, and the
+  fork's qtest checks them in <code>tests/qtest/mpc5744p-siul2-test.c</code>.
+</p>
+
+<h4>A pad's level is resolved, not stored</h4>
+<p>
+  The chip does not keep "the pin level" as one stored value. Whenever an
+  input changes, <code>siul2_resolve_pad()</code> works out the level in this
+  order:
+</p>
+<ol>
+  <li>If the firmware is driving the pad (<code>OBE</code> set, and
+      <code>SSS</code> not set), the pad takes its data bit, <code>PDO</code>,
+      after the inversion bit. On an open-drain pad a high output lets go
+      instead, so the next rule applies.</li>
+  <li>Otherwise, if the board puts a level on the pad (through pad-in), the pad
+      takes that level.</li>
+  <li>Otherwise, if the internal pull is enabled (<code>PUE</code> and
+      <code>PUS</code>), the pad takes the pull's level.</li>
+  <li>Otherwise the pad is 0.</li>
+</ol>
+<p>
+  That is why an LED on a pad the firmware drives follows the firmware, and a
+  button on a pad the firmware does not drive follows the harness. The result
+  is sent on the <strong>pad-out</strong> line whenever it changes. A read of
+  <code>GPDI</code> gives the resolved level, but only when <code>IBE</code>
+  is set; otherwise it reads 0.
+</p>
+
+<h4>Two lines per pad, one bridge</h4>
+<p>
+  The board is built in <code>hw/ppc/devkit_mpc5744p.c</code>. For each of
+  the 155 pads there is a pair of named GPIO lines on the SIUL2 device:
+</p>
+<ul>
+  <li><strong>pad-in</strong> carries the level the board puts on the pad,
+      from outside the chip. It is not the pad's value; the pad's value is
+      what SIUL2 resolves.</li>
+  <li><strong>pad-out</strong> carries the resolved level, to the board.</li>
+</ul>
+<p>
+  With <code>sil=</code> set, the board inserts the SIL bridge between each
+  pad-out and the part that the pad drives on the board. The bridge names each
+  pin (<code>PC11</code>, and <code>led-red</code> as its net where the board has
+  a part there), reports every change as a <code>gpio_changed</code> event, and
+  drives pad-in when the harness asks. The LED models sit behind the bridge, so
+  the bridge sees the pad before the LED does.
+</p>
+<p>
+  Without <code>sil=</code> nothing is inserted, and the LED models hang straight
+  off pad-out. The program behaves the same in both cases; the bridge only
+  observes and drives.
+</p>
+
+<h4>Driving a pin, and contention</h4>
+<p>
+  A <code>drive_gpio</code> request sets pad-in. SIUL2 then resolves the pad
+  again. If the firmware drives that pad, the firmware's level wins, and the
+  bridge answers the request with <code>contention</code>, so the harness
+  knows its level is not what the chip sees. A real board has the same rule:
+  two drivers on one pin, and the chip's output decides.
+</p>
+
+<h4>Analog inputs</h4>
+<p>
+  The ADC has sixteen inputs, <code>ADC1_AN0</code> to <code>ADC1_AN15</code>.
+  Each is held as a property of the ADC model. A <code>drive_analog</code>
+  request in millivolts sets that property to the result the converter would
+  give:
+</p>
+<pre><code>result = min(mV, vref) * 4096 / vref      clipped to 4095, vref = 3300 mV by default</code></pre>
+<p>
+  The potentiometer is an alias for <code>ADC1_AN6</code>. The firmware still
+  has to start a conversion and read <code>CDR6</code>, as it would on the
+  board. The harness changes the physical input and never writes the result
+  register; the firmware does the rest.
+</p>
+
+<h4>Time</h4>
+<p>
+  The PIT is clocked at a fixed 40 MHz. In stepped mode with
+  <code>-icount shift=4</code> every executed instruction counts as 16 ns, so
+  virtual time measures work, not host time. A step ends at the time asked for
+  because the bridge stops the machine at that instant: the stop is a request
+  to the main loop, and the clock is not allowed to move past it (section
+  10.2). Two PIT fixes make the periods exact: a reload is not counted again
+  from the handler's run time, and writing LDVAL while the timer runs sets the
+  limit for the next reload, as the manual describes.
+</p>
+
+<h2 id="industry">11. Notes for engineers adopting this method</h2>
+<p>
+  The method is the same whatever the board: a firmware that runs unchanged,
+  a harness that drives its inputs and watches its outputs in virtual time,
+  and checks written against the requirements. Some things to carry over:
+</p>
+<ol>
+  <li><strong>Test the image you ship.</strong> The lab uses the same ELF that
+      the board flashes. Do not test a rebuilt copy with different flags and
+      call it the release.</li>
+  <li><strong>Prefer stepped time for regression tests.</strong> Stepped results
+      do not depend on the host. Use real time for demonstrations and for
+      problems the stepped mode cannot see, such as timing under a busy host.</li>
+  <li><strong>Record traces.</strong> The bridge's messages are the evidence.
+      Keep the output of <code>step</code> with the commit hashes of the
+      firmware and of QEMU, and run the same steps again later to show the
+      result has not changed.</li>
+  <li><strong>Calibrate against the bench.</strong> Measure the same LEDs on the
+      real board with a scope or logic analyser, with the same firmware. Any
+      difference is a model fact to record, not a bug to hide. Section 9 lists
+      the first things to check.</li>
+  <li><strong>Keep the model honest.</strong> A value that the manual does not
+      give is an assumption. Write it in the model's documentation, as this fork
+      does for the ADC reference, and do not let it pass as a measurement.</li>
+  <li><strong>Mind the load.</strong> A shared build server is a poor place for
+      real-time checks. Give the real-time job its own runner, or run it only on
+      a quiet machine.</li>
+</ol>
+<p>
+  The protocol is documented in
+  <a href="system/ppc/e200-sil.rst"><code>docs/system/ppc/e200-sil.rst</code></a>.
+  <a href="blink6.html">Blink6 on the SIL harness</a> is the same method
+  on the five header LEDs, including the faster-than-real-time run and
+  the PA4 jitter.
+  The Python client in <code>scripts/e200_sil.py</code> is a small reference you
+  can copy into your own harness. It needs only the standard library; a harness
+  in another language needs only a socket and JSON.
+</p>
+
+<script>
+  // A copy button on every code block. Output blocks are not copied.
+  (function () {
+    function fallbackCopy(text, btn) {
+      var ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'absolute';
+      ta.style.left = '-9999px';
+      document.body.appendChild(ta);
+      ta.select();
+      var ok = false;
+      try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+      ta.remove();
+      btn.textContent = ok ? 'Copied' : 'Select and copy';
+      setTimeout(function () { btn.textContent = 'Copy'; }, 1500);
+    }
+    document.querySelectorAll('pre').forEach(function (pre) {
+      if (pre.classList.contains('output')) { return; }
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'copy';
+      btn.textContent = 'Copy';
+      btn.addEventListener('click', function () {
+        var code = pre.querySelector('code');
+        var text = (code || pre).textContent;
+        if (navigator.clipboard && window.isSecureContext) {
+          navigator.clipboard.writeText(text).then(function () {
+            btn.textContent = 'Copied';
+            setTimeout(function () { btn.textContent = 'Copy'; }, 1500);
+          }, function () { fallbackCopy(text, btn); });
+        } else {
+          fallbackCopy(text, btn);
+        }
+      });
+      pre.appendChild(btn);
+    });
+  })();
+</script>
+
+</main>
+</body>
+</html>
