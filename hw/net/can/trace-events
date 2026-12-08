@@ -36,3 +36,4 @@ xlnx_canfd_reset(char *path, uint32_t val) "%s: Resetting controller with value 
 # mpc5744p_flexcan.c (e200 fork)
 mpc5744p_flexcan_tx(int mb, uint32_t id, int dlc) "MB%d id 0x%08x dlc %d"
 mpc5744p_flexcan_rx(int mb, uint32_t id, int dlc) "MB%d id 0x%08x dlc %d"
+mpc5744p_flexcan_unrouted(bool tx, bool rx) "frames held: CAN Tx on a pad %d, CAN Rx from a pad %d"

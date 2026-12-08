@@ -18,6 +18,7 @@
 
 #include "qemu/osdep.h"
 #include "libqtest.h"
+#include "qobject/qdict.h"
 
 #define LINFLEXD0   0xFBE84000      /* serial0: OpenSDA on Rev. E1 */
 #define LINFLEXD1   0xFFE90000
@@ -50,6 +51,23 @@
 #define UARTCTO     0x94
 #define DMATXE      0x98
 #define DMARXE      0x9C
+
+/*
+ * The pins of LINFlexD_0 on the DEVKIT: TXD on PB2, RXD from PB3
+ * (MPC5744PRM Table 4-7: MSCR18 SSS 1, IMCR165 SSS 1)
+ */
+#define SIUL2_PATH  "/machine/soc/siul2"
+#define SIUL2       0xFFFC0000
+#define MSCR(n)     (SIUL2 + 0x240 + 4 * (n))
+#define IMCR(n)     (SIUL2 + 0xA40 + 4 * (n))
+#define MSCR_OBE    0x02000000
+#define MSCR_IBE    0x00080000
+#define PAD_TXD     18
+#define PAD_RXD     19
+#define IMCR_RXD    165
+/* pad-drive (hw/gpio/mpc57xx_siul2.h): a module drives the pad high */
+#define DRIVE_HIGH      0x02
+#define DRIVE_MODULE    0x80
 
 #define LINCR1_INIT     0x00000001
 #define LINCR1_SLEEP    0x00000002
@@ -90,16 +108,47 @@ static void make_boot_image(void)
 #define MACHINE_ARGS "-M devkit-mpc5744p -cpu e200z446n3 " \
                      "-device loader,file=%s,addr=0x00FA0000,force-raw=on"
 
-static QTestState *start(void)
+/* Route TXD and RXD of LINFlexD_0 to their pads, as firmware must */
+static void mux(QTestState *qts, bool tx, bool rx)
 {
-    return qtest_initf(MACHINE_ARGS, boot_image);
+    qtest_writel(qts, MSCR(PAD_TXD), tx ? MSCR_OBE | 1 : 0);
+    qtest_writel(qts, MSCR(PAD_RXD), MSCR_IBE);
+    qtest_writel(qts, IMCR(IMCR_RXD), rx ? 1 : 0);
 }
 
-static QTestState *start_with_serial(int *sock_fd)
+static QTestState *start(void)
+{
+    QTestState *qts = qtest_initf(MACHINE_ARGS, boot_image);
+
+    mux(qts, true, true);
+    return qts;
+}
+
+static QTestState *start_unrouted(int *sock_fd)
 {
     g_autofree char *args = g_strdup_printf(MACHINE_ARGS, boot_image);
 
     return qtest_init_with_serial(args, sock_fd);
+}
+
+static QTestState *start_with_serial(int *sock_fd)
+{
+    QTestState *qts = start_unrouted(sock_fd);
+
+    mux(qts, true, true);
+    return qts;
+}
+
+static int pad_drive(QTestState *qts, int pad)
+{
+    g_autofree char *prop = g_strdup_printf("drive[%d]", pad);
+    QDict *rsp = qtest_qmp(qts, "{ 'execute': 'qom-get', 'arguments': "
+                           "{ 'path': %s, 'property': %s } }",
+                           SIUL2_PATH, prop);
+    int val = qdict_get_int(rsp, "return");
+
+    qobject_unref(rsp);
+    return val;
 }
 
 static uint32_t rd(QTestState *qts, uint32_t reg)
@@ -253,6 +302,51 @@ static void test_transmit(void)
     /* Writing DATA1-DATA3 alone sends nothing */
     qtest_writeb(qts, DUT + BDRL + 2, 'x');
     g_assert_cmphex(rd(qts, UARTSR) & UARTSR_DTF, ==, 0);
+
+    close(sock_fd);
+    qtest_quit(qts);
+}
+
+/*
+ * The UART reaches the serial port only through its pads: MSCR[SSS] and
+ * OBE for TXD, IMCR[SSS] and the pad's IBE for RXD (MPC5744PRM 16.2.11,
+ * 16.2.12, Table 4-9: IMCR SSS 0 is "Disable"). Firmware that skips the
+ * pin setup sends and hears nothing, as on the board.
+ */
+static void test_pins(void)
+{
+    int sock_fd;
+    char buf[8];
+    QTestState *qts = start_unrouted(&sock_fd);
+
+    uart_init(qts, UARTCR_8N1_TXRX, 0);
+
+    /* Not routed: the frame goes out of the UART but reaches no pin */
+    g_assert_cmpint(pad_drive(qts, PAD_TXD) & DRIVE_MODULE, ==, 0);
+    qtest_writeb(qts, DUT + BDRL + 3, 'A');
+    g_assert_cmphex(rd(qts, UARTSR) & UARTSR_DTF, ==, UARTSR_DTF);
+    wr(qts, UARTSR, UARTSR_DTF);
+    g_assert_cmpint(send(sock_fd, "z", 1, 0), ==, 1);
+    g_usleep(50 * 1000);
+    g_assert_cmphex(rd(qts, UARTSR) & UARTSR_DRF, ==, 0);
+
+    /* TXD on PB2: the pad shows the idle (recessive) high of TXD */
+    mux(qts, true, false);
+    g_assert_cmphex(pad_drive(qts, PAD_TXD), ==, DRIVE_MODULE | DRIVE_HIGH);
+    qtest_writeb(qts, DUT + BDRL + 3, 'B');
+    g_assert_cmpint(recv(sock_fd, buf, 1, 0), ==, 1);
+    g_assert_cmpint(buf[0], ==, 'B');
+    g_assert_cmphex(rd(qts, UARTSR) & UARTSR_DRF, ==, 0);
+
+    /* RXD from PB3 */
+    mux(qts, true, true);
+    g_assert_cmpint(send(sock_fd, "y", 1, 0), ==, 1);
+    wait_flag(qts, UARTSR, UARTSR_DRF);
+    g_assert_cmphex(rd(qts, BDRM) & 0xff, ==, 'y');
+
+    /* GPIO function on PB2 again: the module lets go of the pad */
+    qtest_writel(qts, MSCR(PAD_TXD), MSCR_OBE);
+    g_assert_cmpint(pad_drive(qts, PAD_TXD) & DRIVE_MODULE, ==, 0);
 
     close(sock_fd);
     qtest_quit(qts);
@@ -441,6 +535,7 @@ static QTestState *start_lin(int *sock_fd, bool echo)
     QTestState *qts;
 
     qts = qtest_init_with_serial(args, sock_fd);
+    mux(qts, true, true);
     /*
      * These tests step the clock past the SWT_0 timeout: unlock the
      * watchdog and stop it, as the startup code of an image does.
@@ -739,6 +834,7 @@ int main(int argc, char **argv)
     qtest_add_func("/mpc5744p-linflexd/uartcr-rules", test_uartcr_rules);
     qtest_add_func("/mpc5744p-linflexd/transmit", test_transmit);
     qtest_add_func("/mpc5744p-linflexd/transmit-four", test_transmit_four);
+    qtest_add_func("/mpc5744p-linflexd/pins", test_pins);
     qtest_add_func("/mpc5744p-linflexd/receive", test_receive);
     qtest_add_func("/mpc5744p-linflexd/receive-two-locked",
                    test_receive_two_locked);

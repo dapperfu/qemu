@@ -307,6 +307,9 @@ config QCOM_QDSP6SS_CLK
 config MPC5744P_SSCM
     bool
 
+config MPC5744P_CGM
+    bool
+
 config E200_TESTDEV
     bool
 

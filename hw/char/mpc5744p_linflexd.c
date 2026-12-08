@@ -50,6 +50,19 @@
  * waits for software (UARTSR[DRF] set), instead of overrunning as the chip
  * would.
  *
+ * Pins (MPC5744PRM 16.2.11, 16.2.12, Tables 4-7 and 4-9): the bytes reach
+ * the chardev only while the SIUL2 routes TXD to a pad (an MSCR selects
+ * LINn TXD with OBE set, the "txd-routed" input), and bytes from the
+ * chardev reach the receiver only while LINn RXD comes from a pad (its
+ * IMCR selects a pad with IBE set, "rxd-routed"); otherwise they are lost,
+ * as on the chip, and the frame is still sent or awaited inside the
+ * module. A LIN transceiver ("echo") hears TXD on RXD only through both
+ * pads, so a LIN master whose pins are not muxed sees a bit error. With
+ * nothing on those inputs, as in a machine that does not wire the SIUL2,
+ * both count as routed. The "txd" output gives the SIUL2 the level of TXD:
+ * the recessive (high) level of an idle line (52.3.1.2, 52.3.2.1); the
+ * bits of a frame are not rendered as pin edges, they go to the chardev.
+ *
  * Copyright (c) 2026 the e200 fork authors.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -291,10 +304,14 @@ static bool linflexd_lin_mode(MPC5744PLinFlexDState *s)
     return linflexd_in_normal(s) && !linflexd_uart_mode(s);
 }
 
-/* The transmitter hears itself: loop back mode, or a LIN transceiver */
+/*
+ * The transmitter hears itself: loop back mode (inside the module), or a
+ * LIN transceiver, which can only hear TXD and answer on RXD through pads
+ */
 static bool linflexd_tx_readback(MPC5744PLinFlexDState *s)
 {
-    return s->echo || (s->lincr1 & LINCR1_LBKM);
+    return (s->lincr1 & LINCR1_LBKM) ||
+           (s->echo && s->tx_routed && s->rx_routed);
 }
 
 /* One bit time; the baud rate is the clock over 16 * IBR + FBR (52.3.5) */
@@ -409,6 +426,13 @@ static void linflexd_send(MPC5744PLinFlexDState *s, const uint8_t *buf,
 {
     unsigned i;
 
+    if (!s->tx_routed) {
+        /* No pad carries TXD: the bytes never leave the chip */
+        for (i = 0; i < n; i++) {
+            trace_mpc5744p_linflexd_tx_unrouted(s->name, buf[i]);
+        }
+        return;
+    }
     for (i = 0; i < n; i++) {
         trace_mpc5744p_linflexd_tx(s->name, buf[i]);
     }
@@ -572,6 +596,10 @@ static void linflexd_lin_send_break(MPC5744PLinFlexDState *s)
     static const uint8_t zero;
     int on = 1;
 
+    if (!s->tx_routed) {
+        trace_mpc5744p_linflexd_break(s->name, "not sent: TXD not on a pad");
+        return;
+    }
     trace_mpc5744p_linflexd_break(s->name, "sent");
     if (qemu_chr_fe_ioctl(&s->chr, CHR_IOCTL_SERIAL_SET_BREAK, &on) < 0) {
         qemu_chr_fe_write_all(&s->chr, &zero, 1);
@@ -928,6 +956,8 @@ static void linflexd_reset(DeviceState *dev)
     s->dmarxe = 0;
     memset(s->rx_frame, 0, sizeof(s->rx_frame));
     memset(s->lin_data, 0, sizeof(s->lin_data));
+    /* TXD idles recessive; tx_routed and rx_routed are the SIUL2's */
+    qemu_set_irq(s->txd, 1);
     s->ifmi = 0;
     s->rx_next = 0;
     timer_del(s->rx_timer);
@@ -939,6 +969,10 @@ static int linflexd_can_receive(void *opaque)
 {
     MPC5744PLinFlexDState *s = opaque;
 
+    if (!s->rx_routed) {
+        /* RXD comes from no pad: what arrives is lost */
+        return 1;
+    }
     if (linflexd_lin_mode(s) && !(s->lincr1 & LINCR1_LBKM)) {
         return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= s->rx_next;
     }
@@ -959,7 +993,9 @@ static void linflexd_receive(void *opaque, const uint8_t *buf, int size)
     int i;
 
     for (i = 0; i < size; i++) {
-        if (s->lincr1 & LINCR1_LBKM) {
+        if (!s->rx_routed) {
+            trace_mpc5744p_linflexd_rx_unrouted(s->name, buf[i]);
+        } else if (s->lincr1 & LINCR1_LBKM) {
             trace_mpc5744p_linflexd_rx_drop(s->name, buf[i]);
         } else if (linflexd_lin_mode(s)) {
             linflexd_lin_rx_byte(s, buf[i]);
@@ -977,7 +1013,7 @@ static void linflexd_event(void *opaque, QEMUChrEvent event)
     MPC5744PLinFlexDState *s = opaque;
 
     /* A slave takes a break at any point of a frame (52.3.3.1) */
-    if (event == CHR_EVENT_BREAK && linflexd_lin_mode(s) &&
+    if (event == CHR_EVENT_BREAK && s->rx_routed && linflexd_lin_mode(s) &&
         !(s->lincr1 & (LINCR1_MME | LINCR1_LBKM))) {
         linflexd_lin_break_detected(s);
         linflexd_update_irq(s);
@@ -1392,8 +1428,8 @@ static const Property linflexd_properties[] = {
 
 static const VMStateDescription vmstate_linflexd = {
     .name = TYPE_MPC5744P_LINFLEXD,
-    .version_id = 2,
-    .minimum_version_id = 2,
+    .version_id = 3,
+    .minimum_version_id = 3,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(lincr1, MPC5744PLinFlexDState),
         VMSTATE_UINT32(linier, MPC5744PLinFlexDState),
@@ -1428,14 +1464,42 @@ static const VMStateDescription vmstate_linflexd = {
         VMSTATE_INT64(rx_next, MPC5744PLinFlexDState),
         VMSTATE_TIMER_PTR(rx_timer, MPC5744PLinFlexDState),
         VMSTATE_TIMER_PTR(timeout_timer, MPC5744PLinFlexDState),
+        VMSTATE_BOOL(tx_routed, MPC5744PLinFlexDState),
+        VMSTATE_BOOL(rx_routed, MPC5744PLinFlexDState),
         VMSTATE_END_OF_LIST()
     },
 };
+
+static void linflexd_set_tx_routed(void *opaque, int n, int level)
+{
+    MPC5744PLinFlexDState *s = opaque;
+
+    s->tx_routed = level;
+}
+
+static void linflexd_set_rx_routed(void *opaque, int n, int level)
+{
+    MPC5744PLinFlexDState *s = opaque;
+
+    s->rx_routed = level;
+    if (level) {
+        qemu_chr_fe_accept_input(&s->chr);
+    }
+}
 
 static void linflexd_init(Object *obj)
 {
     MPC5744PLinFlexDState *s = MPC5744P_LINFLEXD(obj);
     int i;
+
+    /* Routed until a SIUL2 says otherwise */
+    s->tx_routed = true;
+    s->rx_routed = true;
+    qdev_init_gpio_out_named(DEVICE(obj), &s->txd, MPC5744P_LINFLEXD_TXD, 1);
+    qdev_init_gpio_in_named(DEVICE(obj), linflexd_set_tx_routed,
+                            MPC5744P_LINFLEXD_TXD_ROUTED, 1);
+    qdev_init_gpio_in_named(DEVICE(obj), linflexd_set_rx_routed,
+                            MPC5744P_LINFLEXD_RXD_ROUTED, 1);
 
     for (i = 0; i < MPC5744P_LINFLEXD_NUM_IRQS; i++) {
         sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq[i]);
