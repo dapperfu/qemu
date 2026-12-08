@@ -149,4 +149,6 @@ mpc5744p_linflexd_write(const char *name, uint64_t addr, unsigned size, uint64_t
 mpc5744p_linflexd_tx(const char *name, uint8_t byte) "%s tx 0x%02x"
 mpc5744p_linflexd_rx(const char *name, uint8_t byte) "%s rx 0x%02x"
 mpc5744p_linflexd_rx_drop(const char *name, uint8_t byte) "%s receiver off, dropped 0x%02x"
+mpc5744p_linflexd_tx_unrouted(const char *name, uint8_t byte) "%s TXD on no pad, 0x%02x lost"
+mpc5744p_linflexd_rx_unrouted(const char *name, uint8_t byte) "%s RXD from no pad, 0x%02x lost"
 mpc5744p_linflexd_break(const char *name, const char *dir) "%s break %s"
