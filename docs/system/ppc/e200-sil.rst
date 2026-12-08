@@ -80,9 +80,15 @@ Framing
 The codec is JSON Lines (``E200SILCodec`` keeps the encoding apart from
 what messages mean, so that another one can be added). Each message is one
 JSON object on a line of its own, in UTF-8, ended by a line feed, at most
-65536 bytes with the line feed. A longer line is dropped whole and
-answered with ERROR ``line_too_long``; a line that is not a JSON object
-with ERROR ``bad_json``.
+65536 bytes with the line feed; this holds in both directions. A longer
+line is dropped whole and answered with ERROR ``line_too_long``; a line
+that is not UTF-8, has a NUL byte, or is not exactly one JSON object is
+answered with ERROR ``bad_json``. Either way ``ref`` is null, the line has
+no effect, and the next line is read as usual. A frame may arrive in any
+number of pieces; only the line feed ends it. Blank lines are ignored.
+
+A field of the wrong type (``"mode": 1``, ``"release": 1``) is ERROR
+``bad_request``; it is never taken for its default.
 
 Every message has:
 
@@ -94,14 +100,17 @@ Every message has:
 
 ``seq``
   An integer that grows with every message of a connection, in each
-  direction. QEMU's count from 0; the harness's have to grow (ERROR
-  ``bad_seq``).
+  direction. QEMU's count from 0 and grow by one in the order the harness
+  receives them, the OBSERVEs inside an EDGE_BATCH included. The
+  harness's have to grow: a ``seq`` that does not (one used twice, say)
+  is ERROR ``bad_seq`` with that ``ref``, and the request has no effect.
 
 ``t``
   From QEMU, the virtual time in nanoseconds (``QEMU_CLOCK_VIRTUAL``) at
-  which the message was sent. From the harness, on DRIVE, FAULT and
-  SAMPLE, the virtual time at which the request takes effect (now if it
-  is left out); a time in the past is ERROR ``late``.
+  which the message was sent. From the harness, on DRIVE, FAULT, SAMPLE
+  and WAVE, the virtual time at which the request takes effect (now if it
+  is left out), an integer; a time in the past is ERROR ``late``,
+  anything but an integer ERROR ``bad_request``.
 
 ``ref``
   On answers, the ``seq`` of the request; ``null`` for a line that had no
@@ -109,11 +118,15 @@ Every message has:
 
 Ordering
   Requests take effect in the order of their ``t``, and those for the same
-  time in the order of their ``seq``. QEMU's messages for the same ``t``
-  are in the order of their ``seq``. One change can change several nets:
-  their OBSERVEs come in the order of the board's netlist. With
-  ``-icount`` the same requests give the same messages at the same times
-  in every run.
+  time in the order of their ``seq``, whatever their kind: a DRIVE, FAULT
+  or SAMPLE that waits for its time and each step of a WAVE are played by
+  one timer of the virtual clock, so a WAVE edge and a DRIVE at the same
+  ``t`` take effect in the order the harness sent them. QEMU's messages
+  for the same ``t`` are in the order of their ``seq``. One change can
+  change several nets: their OBSERVEs come in the order of the board's
+  netlist. With ``-icount`` the same requests give the same messages at
+  the same times in every run; the qtest checks this by running a
+  scenario twice and comparing every message but the ``session``.
 
 Signals
 -------
@@ -154,7 +167,10 @@ Messages of the harness
 ``RESET``
   At once (at a boundary in lockstep): QEMU lets go of everything the
   harness put on the board (drives, faults, requests waiting for their
-  time), resets the machine and answers RESET_DONE.
+  time, waves), resets the machine and answers RESET_DONE. A reset that
+  does not come from the harness (a watchdog, the firmware, QMP
+  ``system_reset``) resets the board's MCU only: the plant is outside the
+  board, so drives, faults, waves and requests for later stay.
 
 ``DRIVE``
   ``id``, and ``value`` 0 or 1 with ``mode`` ``strong`` (default) or
@@ -165,6 +181,12 @@ Messages of the harness
 
 ``SAMPLE``
   ``id``; SAMPLE_RESULT now, or at ``t``.
+
+A DRIVE, FAULT or SAMPLE for later is checked when it arrives, and refused
+then if it is wrong; ACK ``scheduled`` means it will take effect. At most
+4096 wait at a time; one more is ERROR ``queue_full`` and has no effect,
+nothing is dropped silently. A long periodic stimulus is a WAVE, which
+takes no room in that queue.
 
 ``FAULT``
   ``id`` and ``fault``: ``stuck_low``, ``stuck_high`` (overrides every
@@ -186,7 +208,22 @@ Messages of the harness
   ``offset_uv``, ``amplitude_uv``, ``count``) or ``ramp`` (``from_uv``,
   ``to_uv``, ``duration_ns``, ``step_ns``). ``release`` true lets go of
   the net when the wave ends. ``t`` schedules the start. ACK, with
-  ``scheduled`` when ``t`` is still to come.
+  ``scheduled`` when ``t`` is still to come. A net has one wave: a new
+  WAVE on it takes the place of the one it has. A wave whose last step
+  would come after the last virtual time there is (2^63 - 1 ns) is ERROR
+  ``out_of_range``.
+
+``CANCEL``
+  ``ref``: the ``seq`` of a DRIVE, FAULT or SAMPLE whose time has not
+  come, or of a WAVE that is scheduled or playing. At once (``t`` is
+  ERROR ``bad_request``). The request is forgotten (a cancelled SAMPLE
+  gives no SAMPLE_RESULT); a wave that plays stops as if it had run out,
+  the net keeping the level it has, or let go when the wave said
+  ``release``; one that has not started leaves the net as it is.
+  ACK with ``cancelled``, the type of what was cancelled, and ``at`` (its
+  time) or ``started`` (for a WAVE). ERROR ``bad_ref`` when nothing
+  scheduled or playing has that ``seq``: it took effect already, ended,
+  was cancelled or was refused.
 
 ``PWM_CONFIG``
   Known to the protocol and refused as ``unsupported``: no timer or PWM
@@ -198,19 +235,57 @@ Messages of QEMU
 ----------------
 
 ``READY``
-  ``session``, ``soc``, ``board``, ``rev``, ``source`` (the schematic),
-  ``map_hash``, ``codec``, ``mode``, ``quantum_ns``, ``strict``,
-  ``on_disconnect``, ``timebase`` (``unit`` ns, ``clock`` virtual,
-  ``icount``, ``ns_per_insn``), ``io_mv``, ``max_line``,
-  ``max_deferred``, ``features``, ``unsupported`` (with the reason),
-  ``conns`` (every connector pin with its role and net), ``nets``,
-  ``parts``, ``pads`` (each pad with ``pad``, ``net``, and when bonded
-  ``lqfp`` and ``ball`` from the SIUL2 pin table).
+  ``session``, ``version`` (2), ``machine`` (the QEMU machine type),
+  ``soc`` (the MCU), ``cores`` (each CPU with ``index``, ``model``, the
+  exact core, and ``type``, its QOM type), ``board``, ``rev``,
+  ``source`` (the schematic), ``map_hash``, ``codec``, ``mode``,
+  ``quantum_ns``, ``strict``, ``on_disconnect``, ``timebase``,
+  ``io_mv``, ``max_line``, ``max_deferred``, ``features``,
+  ``unsupported`` (with the reason), ``faults`` and ``waves`` (the
+  ``fault`` and ``shape`` values FAULT and WAVE take), ``queues``,
+  ``reset``, ``migration``, ``conns`` (every connector pin with its
+  ``role``, ``net`` and ``fidelity``), ``nets``, ``parts``, ``pads``
+  (each pad with ``pad``, ``net``, ``fidelity``, and when bonded
+  ``lqfp`` and ``ball`` from the SIUL2 pin table), ``buses`` (each
+  transceiver and UART bridge line with ``part``, ``kind`` ``can``,
+  ``lin``, ``flexray`` or ``uart``, ``net``, and ``pin``, ``chip`` and
+  ``supply`` or ``direction``). READY reports only what the model
+  knows; it is one frame, so at most 65536 bytes.
+
+  ``timebase``
+    ``unit`` ns, ``clock`` virtual, ``icount``, ``ns_per_insn`` (with
+    ``-icount``), ``resolution_ns`` 1, ``default_quantum_ns``,
+    ``sync_timeout_ms`` (0: none) and ``order`` ``t,seq``.
+
+  ``queues``
+    ``line`` (65536), ``deferred`` (4096) and ``deferred_used``,
+    ``waves`` (one per net), ``edge_batch_bytes`` (the longest
+    EDGE_BATCH frame, 65536).
+
+  ``reset``
+    ``generation``, the resets of the machine since it was created (the
+    power-on reset is the first), ``on_harness_reset`` ``release`` and
+    ``on_machine_reset`` ``keep`` (see RESET).
+
+  ``migration``
+    ``while_attached`` false, ``when_detached`` (whether the board and
+    the interface could be migrated once the harness disconnects) and
+    ``reasons``. See `Snapshots and migration`_.
+
+  ``fidelity``
+    How closely the model follows a pin: ``edge`` (digital levels
+    resolved at the virtual time of each change, ideal drivers),
+    ``analog`` (as ``edge``, and an ideal converter reads the voltage),
+    ``route`` (a bus line: route, supply and idle level only; the
+    traffic goes through a host interface of its own), ``rail`` (a supply
+    or ground) or ``none`` (not connected, or not resolved from the
+    schematic). It is what the pin can have; a pad that a module owns at
+    run time still shows as ``periph`` (see `Fidelity limits`_).
 
 ``RESET_DONE``
   ``cause`` ``harness`` (``ref`` the RESET) or ``machine`` (a watchdog,
-  the firmware, QMP; ``ref`` null), and ``signals``: every net as it is
-  after the reset.
+  the firmware, QMP; ``ref`` null), ``generation`` (as in READY), and
+  ``signals``: every net as it is after the reset.
 
 ``OBSERVE``
   A net or an LED changed. ``id``, ``value``, ``uv`` (the node's voltage
@@ -222,8 +297,11 @@ Messages of QEMU
   pad, ``off``, ``null`` for a reserved SSS).
 
 ``EDGE_BATCH``
-  In ``batch`` mode, the OBSERVEs of a quantum in ``edges``, sent before
-  its SYNC.
+  In ``batch`` mode, the OBSERVEs of a quantum in ``edges``, in order,
+  each with its own ``seq`` and ``t``, sent before its SYNC. A quantum
+  whose edges do not fit in one frame gives several EDGE_BATCHes as it
+  runs: all but the last of the quantum have ``more`` true. The SYNC's
+  ``events`` counts the edges of all of them.
 
 ``SYNC``
   Lockstep: the machine is stopped at ``t``, boundary ``boundary``;
@@ -249,7 +327,8 @@ Messages of QEMU
   ``unknown_type``, ``unknown_signal``, ``not_drivable``, ``bad_value``,
   ``out_of_range``, ``late``, ``queue_full`` (4096 requests wait for
   their time already), ``busy``, ``wrong_mode``, ``bad_ref``,
-  ``unsupported``, ``timeout``.
+  ``unsupported``, ``timeout``. A harness should take a code it does
+  not know as a refusal like any other.
 
 Lockstep
 --------
@@ -264,13 +343,39 @@ reports what changed, stops, and sends the next SYNC.
 Disconnecting, reconnecting, backpressure
 -----------------------------------------
 
-When the harness goes away, everything it put on the board is let go,
-the requests waiting for their time are dropped, and a machine in
-lockstep or strict mode stops. A harness that connects again starts a new
-session with HELLO; the machine stays stopped until its CONTINUE.
+When the harness goes away, everything it put on the board is let go
+(with ``on_disconnect`` ``hold``, its drives and faults stay), the
+requests waiting for their time and the waves are dropped, and a machine
+in lockstep or strict mode stops. A frame it had half sent and the edges
+of a quantum not yet reported are dropped with the session. A harness
+that connects again starts a new session with HELLO; the machine stays
+stopped until its CONTINUE.
 
 QEMU writes every message whole; a harness that reads slowly holds the
-machine up, and nothing is dropped or reordered.
+machine up, and nothing is dropped or reordered, in ``events`` and in
+``batch`` mode alike. The qtest reads 3000 edges of one quantum through
+a small socket buffer, slowly, and finds every ``seq``. Host time plays
+no part in what the guest sees; it only paces the harness.
+
+Snapshots and migration
+-----------------------
+
+A connected harness blocks migration, ``savevm`` and every other
+snapshot, with a migration blocker whose reason ``query-migrate`` lists
+under ``blocked-reasons``: its session is a live connection, with its
+sequence numbers and what it scheduled, which cannot go to another QEMU.
+To save a machine, disconnect the harness first (``on_disconnect``
+``hold`` keeps its drives and faults on the board), save, and connect
+again; the new session starts with HELLO.
+
+Once the harness has gone, nothing of its session is left to save. The
+interface keeps across sessions the count of lockstep boundaries (SYNC
+``boundary`` goes on from it), the reset ``generation``, the count of
+refusals and the LEDs as they were last reported; these are migrated.
+The drives, faults, parts, jumpers and resolved levels of the nets
+belong to the board nets (``hw/misc/e200_board.c``), which have no
+migratable state yet, so a DEVKIT machine cannot be saved or migrated
+until they do; READY ``migration`` says so.
 
 Resolution
 ----------
@@ -353,5 +458,3 @@ protocol. Meson does not build it. From the source tree::
 ``tests/e200/sil_harness.py`` runs a firmware end to end in strict
 lockstep (``make -C tests/e200 check-sil``), twice, and compares the logs.
 
-The state of the interface and of the board nets is not migrated, so a
-machine with them cannot be saved or migrated.
