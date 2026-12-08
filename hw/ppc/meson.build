@@ -69,6 +69,7 @@ ppc_ss.add(when: 'CONFIG_MPC5744P_SOC', if_true: files('mpc5744p_soc.c'))
 ppc_ss.add(when: 'CONFIG_DEVKIT_MPC5744P', if_true: files('devkit_mpc5744p.c'))
 # MPC5748G SoC and DEVKIT-MPC5748G board (e200 fork only)
 ppc_ss.add(when: 'CONFIG_MPC5748G_SOC', if_true: files('mpc5748g_soc.c'))
+ppc_ss.add(when: 'CONFIG_DEVKIT_MPC5748G', if_true: files('devkit_mpc5748g.c'))
 ppc_ss.add(when: 'CONFIG_PPC440', if_true: files(
   'ppc440_bamboo.c',
   'ppc440_uc.c'))
