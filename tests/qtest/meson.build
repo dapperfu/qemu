@@ -194,7 +194,8 @@ qtests_ppc = \
     ['mpc5744p-swt-test', 'mpc5744p-linflexd-test', 'mpc5744p-boot-test',                        \
      'mpc5744p-intc-test', 'mpc5744p-pit-test', 'mpc5744p-flexcan-test',                           \
      'mpc5744p-adc-test', 'mpc5744p-siul2-test', 'devkit-mpc5744p-test',                       \
-     'devkit-mpc5744p-sil-test', 'mpc5744p-dspi-test'] : []) +                                \
+     'devkit-mpc5744p-sil-test', 'mpc5744p-dspi-test',                                        \
+     'devkit-mpc5744p-bus-test'] : []) +                                                           \
   ['boot-order-test']
 
 qtests_ppc64 = \
