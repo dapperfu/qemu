@@ -1,0 +1,514 @@
+<!doctype html>
+<!--
+  Blink6 timing lab for the DEVKIT-MPC5744P SIL harness.
+
+  e200 fork only. GitHub Pages serves this from docs/. The Sphinx manual
+  does not use it. Written with AI assistance; under
+  docs/devel/code-provenance.rst it must never be submitted to upstream QEMU.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Blink6 on the SIL harness</title>
+<meta name="description"
+      content="How Blink6's five LED pins were checked on the e200 SIL harness, in real time, faster than real time, and lockstep.">
+<style>
+  :root {
+    --bg: #fbfaf7;
+    --fg: #1d1d1b;
+    --muted: #5d5b56;
+    --rule: #d9d5cc;
+    --code-bg: #f1efe9;
+    --code-fg: #1d1d1b;
+    --accent: #2f5d8a;
+    --ok: #256b3a;
+    --warn: #8a5a12;
+    --warn-bg: #fbf3e2;
+    --tip-bg: #eef4fa;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #161614;
+      --fg: #e8e6e0;
+      --muted: #a09d95;
+      --rule: #3a3833;
+      --code-bg: #22211e;
+      --code-fg: #e8e6e0;
+      --accent: #8fb6dc;
+      --ok: #7fc596;
+      --warn: #e0b36b;
+      --warn-bg: #2a2516;
+      --tip-bg: #1b2330;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #161614;
+    --fg: #e8e6e0;
+    --muted: #a09d95;
+    --rule: #3a3833;
+    --code-bg: #22211e;
+    --code-fg: #e8e6e0;
+    --accent: #8fb6dc;
+    --ok: #7fc596;
+    --warn: #e0b36b;
+    --warn-bg: #2a2516;
+    --tip-bg: #1b2330;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font: 16px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main {
+    max-width: 960px;
+    margin: 0 auto;
+    padding: 24px 16px 80px;
+  }
+  h1 { font-size: 2rem; line-height: 1.2; margin: 0.4em 0 0.2em; }
+  h2 { font-size: 1.45rem; margin: 2.2em 0 0.5em; padding-top: 0.6em;
+       border-top: 1px solid var(--rule); }
+  h3 { font-size: 1.12rem; margin: 1.6em 0 0.4em; }
+  p, li, blockquote { max-width: 72ch; }
+  a { color: var(--accent); }
+  code {
+    font: 0.92em/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    background: var(--code-bg);
+    padding: 0.08em 0.3em;
+    border-radius: 3px;
+  }
+  pre {
+    position: relative;
+    background: var(--code-bg);
+    color: var(--code-fg);
+    padding: 14px 16px;
+    border-radius: 6px;
+    overflow-x: auto;
+    margin: 0.9em 0 1.2em;
+  }
+  pre code {
+    background: none;
+    padding: 0;
+    font-size: 0.88rem;
+    white-space: pre;
+  }
+  pre.output { border-left: 3px solid var(--muted); }
+  .copy {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    font: 0.75rem system-ui, sans-serif;
+    color: var(--muted);
+    background: var(--bg);
+    border: 1px solid var(--rule);
+    border-radius: 4px;
+    padding: 2px 8px;
+    cursor: pointer;
+  }
+  .copy:hover { color: var(--fg); }
+  .note, .warn, .check {
+    border-left: 4px solid var(--accent);
+    background: var(--tip-bg);
+    padding: 10px 14px;
+    margin: 1.1em 0;
+    border-radius: 0 6px 6px 0;
+    max-width: 72ch;
+  }
+  .warn { border-color: var(--warn); background: var(--warn-bg); }
+  .check { border-color: var(--ok); }
+  table {
+    border-collapse: collapse;
+    width: 100%;
+    margin: 1em 0 1.4em;
+    font-size: 0.93rem;
+    display: block;
+    overflow-x: auto;
+  }
+  th, td {
+    text-align: left;
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--rule);
+    vertical-align: top;
+    white-space: nowrap;
+  }
+  th { font-weight: 650; }
+  td.wrap { white-space: normal; }
+  .lede { font-size: 1.08rem; color: var(--muted); max-width: 70ch; }
+  .meta { color: var(--muted); font-size: 0.9rem; }
+  .toc { font-size: 0.95rem; }
+  .toc ol { padding-left: 1.2em; }
+  .tag {
+    font: 0.72rem system-ui, sans-serif;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+  }
+  blockquote {
+    margin: 1em 0;
+    padding: 4px 16px;
+    border-left: 3px solid var(--rule);
+    color: var(--muted);
+  }
+  @media (max-width: 600px) {
+    body { font-size: 15px; }
+    h1 { font-size: 1.6rem; }
+  }
+</style>
+</head>
+<body>
+<main>
+
+<p class="tag">e200 fork &middot; GitHub Pages &middot; not an upstream QEMU document</p>
+<h1>Blink6 LEDs on the SIL harness</h1>
+<p class="lede">
+  One worked run of the software-in-the-loop harness: the Blink6 example
+  for the DEVKIT-MPC5744P, and how its five LED periods were checked in
+  real time, faster than real time, and lockstep.
+</p>
+<p class="meta">
+  Companion to the
+  <a href="sil.html">SIL lab</a>.
+  The protocol is
+  <a href="system/ppc/e200-sil.rst"><code>docs/system/ppc/e200-sil.rst</code></a>.
+  Image: <code>Blink6.elf</code> from
+  <code>examples/basics/Blink6</code> of the DEVKIT-MPC5744P examples.
+  Emulator: <code>build-e200-release/qemu-system-ppc</code>.
+</p>
+
+<nav class="toc">
+  <ol>
+    <li><a href="#claim">What was claimed</a></li>
+    <li><a href="#firmware">What the firmware does</a></li>
+    <li><a href="#path">How a toggle becomes an OBSERVE</a></li>
+    <li><a href="#clocks">Three ways of running the clock</a></li>
+    <li><a href="#score">How an interval was scored</a></li>
+    <li><a href="#results">Results</a></li>
+    <li><a href="#pa4">PA4, worked out</a></li>
+    <li><a href="#still">Pins that must not blink</a></li>
+    <li><a href="#limits">What this does not show</a></li>
+  </ol>
+</nav>
+
+<h2 id="claim">1. What was claimed</h2>
+<blockquote>
+  Five header pins toggle at 250, 125, 62.5, 31.25 and 15.625&nbsp;ms.
+  J1-16 stays low. J1-14 stays undriven. The same periods hold when
+  virtual time tracks the host, when it runs ahead of the host, and when
+  the harness steps it.
+</blockquote>
+
+<h2 id="firmware">2. What the firmware does</h2>
+<p>
+  Blink6 is a 32-bit big-endian PowerPC ELF. Its entry point is
+  <code>0x1000000</code>. It runs FreeRTOS on a 160&nbsp;MHz system clock.
+  The tick is PIT_0 channel 0 at 1600&nbsp;Hz
+  (<code>configTICK_RATE_HZ</code> in
+  <code>include/FreeRTOSConfig.h</code>), so one tick is 0.625&nbsp;ms.
+  <code>main</code> creates five tasks, all at the same priority, before
+  <code>vTaskStartScheduler</code>, so they start on the same tick. Each
+  task waits with <code>xTaskDelayUntil</code> and then toggles one pad:
+</p>
+<pre><code>static struct blink leds[] = {
+    { "J1-12", PA8, configTICK_RATE_HZ / 4U },    /* 2 Hz  */
+    { "J1-10", PA7, configTICK_RATE_HZ / 8U },    /* 4 Hz  */
+    { "J1-08", PA6, configTICK_RATE_HZ / 16U },   /* 8 Hz  */
+    { "J1-06", PA5, configTICK_RATE_HZ / 32U },   /* 16 Hz */
+    { "J1-04", PA4, configTICK_RATE_HZ / 64U }    /* 32 Hz */
+};
+
+static void blink_task(void *arg)
+{
+    const struct blink *led = arg;
+    TickType_t wake = xTaskGetTickCount();
+
+    for (;;) {
+        (void)xTaskDelayUntil(&amp;wake, led-&gt;half_period);
+        SIUL2.GPDO[led-&gt;pin].R ^= 1;
+    }
+}</code></pre>
+<p>
+  One blink is the LED on and then off, so a 2&nbsp;Hz blink changes the
+  pin four times a second. The interval the harness should see is the
+  half-period.
+</p>
+<table>
+  <thead>
+    <tr>
+      <th>Header</th><th>Pad</th><th>Blink</th>
+      <th>Between changes</th><th>Ticks</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr><td>J1-12</td><td>PA8</td><td>2 Hz</td><td>250 ms</td><td>400</td></tr>
+    <tr><td>J1-10</td><td>PA7</td><td>4 Hz</td><td>125 ms</td><td>200</td></tr>
+    <tr><td>J1-08</td><td>PA6</td><td>8 Hz</td><td>62.5 ms</td><td>100</td></tr>
+    <tr><td>J1-06</td><td>PA5</td><td>16 Hz</td><td>31.25 ms</td><td>50</td></tr>
+    <tr><td>J1-04</td><td>PA4</td><td>32 Hz</td><td>15.625 ms</td><td>25</td></tr>
+  </tbody>
+</table>
+<p>
+  J1-16 is PB6, the common return of the LEDs, driven low and left there.
+  J1-14 is PE7, which is input only, so that task does not exist and that
+  LED stays dark. The LEDs are high-side: a pad at 1 lights its LED.
+  Together the five count in binary, J1-04 the low bit, one count from 0
+  to 31 in 0.5&nbsp;s.
+</p>
+
+<h2 id="path">3. How a toggle becomes an OBSERVE</h2>
+<p>
+  The harness does not read <code>GPDO</code>. The write in
+  <code>blink_task</code> is an ordinary store to the SIUL2. From there:
+</p>
+<ol>
+  <li><code>SIUL2.GPDO[pin]</code> updates the GPIO output level
+      (<code>hw/gpio/mpc57xx_siul2.c</code>).</li>
+  <li>The pad's output buffer, enabled by <code>MSCR[OBE]</code> with
+      <code>SSS</code> selecting GPIO, drives that level onto the board
+      net (<code>hw/misc/e200_board.c</code>).</li>
+  <li>The harness interface (<code>hw/misc/e200_sil.c</code>) sends one
+      <code>OBSERVE</code> for the net. <code>t</code> is
+      <code>QEMU_CLOCK_VIRTUAL</code> in nanoseconds, and
+      <code>cause</code> is <code>mcu</code>.</li>
+</ol>
+<p>
+  On this board the net label is the pad name, so the five LEDs arrive as
+  <code>net:PA8</code>, <code>net:PA7</code>, <code>net:PA6</code>,
+  <code>net:PA5</code> and <code>net:PA4</code>. The same nodes can be
+  sampled by connector pin. The schematic numbers them
+  <code>J1-4</code>, not <code>J1-04</code>. A level change is reported
+  at the instant the GPIO write takes effect. There is no rise time in
+  the model, so a period measured here is the period of the firmware's
+  writes, not the period of a scope on the header.
+</p>
+<div class="note">
+  The first <code>OBSERVE</code> on a net is not one of these periods. It
+  is the first time the task runs, when the scheduler starts, and that is
+  not a tick boundary. Every interval below is taken from the second edge
+  onward.
+</div>
+
+<h2 id="clocks">4. Three ways of running the clock</h2>
+<p>
+  The client is <code>scripts/e200_sil.py</code>. It sends
+  <code>HELLO</code> and then reads every <code>OBSERVE</code>. In
+  lockstep it also sends <code>CONTINUE</code>. The period is always
+  judged on virtual time. What changes is how that time relates to the
+  host.
+</p>
+
+<h3>Real time</h3>
+<p>No <code>-icount</code>. <code>QEMU_CLOCK_VIRTUAL</code> follows the host.</p>
+<pre><code>qemu-system-ppc -M devkit-mpc5744p,sil=sil \
+    -chardev socket,id=sil,path=/tmp/sil.sock,server=on,wait=off \
+    -display none -monitor none -serial none \
+    -kernel Blink6.elf</code></pre>
+<p>
+  Over 2.516&nbsp;s of host time the virtual clock also advanced
+  2.516&nbsp;s.
+</p>
+
+<h3>Faster than real time</h3>
+<p>
+  <code>-icount shift=7,sleep=off</code>. Each executed instruction
+  advances virtual time by 2<sup>7</sup>&nbsp;ns, which <code>READY</code>
+  reports as <code>ns_per_insn</code> 128, and QEMU does not sleep to
+  match the host. 2.500&nbsp;s of virtual time took 0.087&nbsp;s of host
+  time, about 29 times real time.
+</p>
+<pre><code>qemu-system-ppc -M devkit-mpc5744p,sil=sil \
+    -icount shift=7,sleep=off \
+    -chardev socket,id=sil,path=/tmp/sil.sock,server=on,wait=off \
+    -display none -monitor none -serial none \
+    -kernel Blink6.elf</code></pre>
+
+<h3>Emulated time, lockstep</h3>
+<p>
+  Strict lockstep, 16&nbsp;ns per instruction. <code>HELLO</code> asked
+  for <code>mode</code> <code>lockstep</code>, a <code>quantum_ns</code>
+  of 1&nbsp;ms, and the <code>map_hash</code> of
+  <code>plans/devkit-mpc5744p-nets.tsv</code>. Without that hash, strict
+  mode refuses the session with <code>map_mismatch</code>. The machine
+  stays stopped until <code>CONTINUE</code>. One thousand six hundred
+  steps ended at exactly 1.600000000&nbsp;s, the time that was asked for.
+</p>
+<pre><code>qemu-system-ppc -M devkit-mpc5744p,sil=sil,sil-strict=on \
+    -icount shift=4,sleep=off \
+    -chardev socket,id=sil,path=/tmp/sil.sock,server=on,wait=off \
+    -display none -monitor none -serial none \
+    -kernel Blink6.elf</code></pre>
+
+<h2 id="score">5. How an interval was scored</h2>
+<p>
+  For each net, take the <code>t</code> fields of its
+  <code>OBSERVE</code> messages, drop the first, and form the gaps.
+</p>
+<pre class="output"><code>gaps[i]    = t[i + 1] - t[i]       for i from 1
+want       = half-period in ns     (15625000 for PA4)
+mean       = sum(gaps) / len(gaps)
+worst      = max(abs(gap - want))
+pair[i]    = (gaps[i] + gaps[i + 1]) / 2
+pair worst = max(abs(pair - want))</code></pre>
+<p>
+  <code>mean</code> is the rate. <code>worst</code> is one gap.
+  <code>pair worst</code> is there because the five tasks share a
+  priority. <code>xTaskDelayUntil</code> wakes a task on a tick, and when
+  several LEDs change on that same tick they run one after another. The
+  later task's store is late by the earlier tasks' instructions, and the
+  next gap is short by the same amount, so the gaps alternate and the
+  pair cancels it. Under <code>-icount</code> that lateness is a fixed
+  number of instructions. In real time it also includes the host
+  scheduling the QEMU process.
+</p>
+
+<h2 id="results">6. Results</h2>
+<p>
+  Mean interval, worst single gap, and worst paired gap. The real-time
+  column is a run in which the host kept the virtual clock level with
+  the wall clock. The other two columns do not depend on that.
+</p>
+<table>
+  <thead>
+    <tr>
+      <th>Net</th>
+      <th>Wanted</th>
+      <th>Real time<br>mean / worst / pair</th>
+      <th>29&times;<br>mean / worst / pair</th>
+      <th>Lockstep<br>mean / worst / pair</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>net:PA8</code></td><td>250 ms</td>
+      <td>250.000 ms / 15 &micro;s / 7 &micro;s</td>
+      <td>250.000 ms / 0 / 0</td>
+      <td>250.000 ms / 0 / 0</td>
+    </tr>
+    <tr>
+      <td><code>net:PA7</code></td><td>125 ms</td>
+      <td>124.997 ms / 98 &micro;s / 26 &micro;s</td>
+      <td>125.000 ms / 72 &micro;s / 0</td>
+      <td>125.001 ms / 9 &micro;s / 0</td>
+    </tr>
+    <tr>
+      <td><code>net:PA6</code></td><td>62.5 ms</td>
+      <td>62.501 ms / 155 &micro;s / 43 &micro;s</td>
+      <td>62.502 ms / 146 &micro;s / 36 &micro;s</td>
+      <td>62.500 ms / 18 &micro;s / 4 &micro;s</td>
+    </tr>
+    <tr>
+      <td><code>net:PA5</code></td><td>31.25 ms</td>
+      <td>31.249 ms / 209 &micro;s / 80 &micro;s</td>
+      <td>31.249 ms / 220 &micro;s / 73 &micro;s</td>
+      <td>31.250 ms / 28 &micro;s / 9 &micro;s</td>
+    </tr>
+    <tr>
+      <td><code>net:PA4</code></td><td>15.625 ms</td>
+      <td>15.625 ms / 254 &micro;s / 102 &micro;s</td>
+      <td>15.626 ms / 294 &micro;s / 110 &micro;s</td>
+      <td>15.625 ms / 37 &micro;s / 14 &micro;s</td>
+    </tr>
+  </tbody>
+</table>
+<div class="check">
+  The means sit on the periods the source asks for. Every worst gap in
+  this run is inside one 625&nbsp;&micro;s tick. Lockstep is the tightest:
+  virtual time is a count of instructions, and each step stops on the
+  nanosecond <code>CONTINUE</code> named.
+</div>
+
+<h2 id="pa4">7. PA4, worked out</h2>
+<p>
+  PA4 is the fastest pin, 25 ticks, 15.625&nbsp;ms, so a scheduling offset
+  is the largest fraction of its period. These are successive gaps from
+  the 29&times; run, in nanoseconds, beside the 15.625&nbsp;ms target:
+</p>
+<pre class="output"><code>gap          error
+15_847_680   +222_680
+15_402_240   -222_760
+15_847_680   +222_680
+15_402_240   -222_760</code></pre>
+<p>
+  The long gap and the short gap add to 31.249920&nbsp;ms, and half of
+  that is 15.624960&nbsp;ms, 40&nbsp;ns under the target. That 40&nbsp;ns
+  is the pair residual. The &plusmn;223&nbsp;&micro;s is the alternation:
+  on the ticks where other LED tasks are also due, PA4 runs after them
+  and the store lands late; on the ticks where it is the only one due, it
+  runs at once and the store lands early. The next gap makes up the
+  difference. <code>xTaskDelayUntil</code> is what keeps the average
+  honest. It counts from the wake time, not from the time the task
+  finishes the store, so the time spent in the other tasks does not
+  accumulate.
+</p>
+<p>
+  294&nbsp;&micro;s is <code>worst</code> over the whole 2.5&nbsp;s, not
+  the &plusmn;223&nbsp;&micro;s of this particular pair.
+  294&nbsp;&micro;s is still under one tick (625&nbsp;&micro;s). Dividing
+  by <code>ns_per_insn</code> of 128 gives about 2300 instructions of skew
+  between the tick and the store, which is the other tasks' prologue on a
+  busy tick, not a wrong delay count. If the delay were 24 or 26 ticks
+  the mean would sit 625&nbsp;&micro;s off, and it does not.
+</p>
+<div class="warn">
+  In the real-time run the same pin's worst gap was 254&nbsp;&micro;s and
+  its pair residual 102&nbsp;&micro;s, with the mean still 15.625&nbsp;ms.
+  A later pass, while the host was busier, kept the mean at 15.649&nbsp;ms
+  and still matched virtual time to the wall clock, but a single gap was
+  off by 2.65&nbsp;ms. That extra is the host, not the guest: the
+  29&times; run and the lockstep run, which do not sleep for the host
+  clock, stayed at 294&nbsp;&micro;s and 37&nbsp;&micro;s. Real time is
+  the right check that the virtual clock tracks the host. Lockstep is the
+  right check that the firmware's delays are the ones in
+  <code>leds[]</code>.
+</div>
+
+<h2 id="still">8. Pins that must not blink</h2>
+<p>
+  After the real-time run, <code>SAMPLE</code> of <code>J1-16</code>
+  returned <code>low</code> and <code>SAMPLE</code> of
+  <code>J1-14</code> returned <code>float</code>. PB6 was driven to 0 at
+  startup and no task changes it. PE7 has no output driver, so the net is
+  never driven and the harness reports it floating. Neither id appeared
+  in the <code>OBSERVE</code> stream.
+</p>
+
+<h2 id="limits">9. What this does not show</h2>
+<p>
+  The model changes a net at the instant of the store. A measurement that
+  passes here says the PIT tick and <code>xTaskDelayUntil</code> produced
+  the intervals in the table. It does not say how long the pad takes to
+  slew on the board, and it does not include the on-board red LED. That
+  LED is PC11, lit only if a task cannot be created or overflows its
+  stack, and it stayed off.
+</p>
+<p>
+  <a href="sil.html">Back to the SIL lab</a>.
+</p>
+
+<script>
+  (function () {
+    document.querySelectorAll('pre').forEach(function (pre) {
+      if (pre.classList.contains('output')) { return; }
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'copy';
+      btn.textContent = 'Copy';
+      btn.addEventListener('click', function () {
+        var code = pre.querySelector('code');
+        var text = (code || pre).textContent;
+        if (navigator.clipboard && window.isSecureContext) {
+          navigator.clipboard.writeText(text).then(function () {
+            btn.textContent = 'Copied';
+            setTimeout(function () { btn.textContent = 'Copy'; }, 1500);
+          });
+        }
+      });
+      pre.appendChild(btn);
+    });
+  })();
+</script>
+
+</main>
+</body>
+</html>

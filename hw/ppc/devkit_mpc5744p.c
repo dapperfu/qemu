@@ -25,8 +25,9 @@
  *            through J174, under the same conditions. canbus1 and canbus2
  *            are CAN_1 and CAN_2, which the board brings to its headers
  *            without a transceiver: a can-bus there stands for one the
- *            harness wires to those pins. A bus takes can-host-socketcan
- *            (if=can0 or if=vcan0); see docs/system/devices/can.rst
+ *            harness wires to those pins. Each bus takes
+ *            can-host-socketcan (if=can0 or if=vcan0) and can-host-candump
+ *            (a candump log); see docs/system/devices/can.rst
  *   RGB LED  D7, PC11 red, PC12 green, PC13 blue, cathodes through 270 ohm,
  *            common anode on 3V3_SR2: lit while the pad is driven low. The
  *            read-only properties led-red, led-green and led-blue
@@ -552,8 +553,9 @@ static void devkit_mpc5744p_instance_init(Object *obj)
                                  (Object **)&dms->canbus[i],
                                  object_property_allow_set_link, 0);
         object_property_set_description(obj, name,
-            "CAN bus for this FlexCAN. A host endpoint is "
-            "can-host-socketcan (if=can0 or if=vcan0)");
+            "CAN bus for this FlexCAN. Host endpoints are "
+            "can-host-socketcan (if=can0 or if=vcan0) and "
+            "can-host-candump (a candump log)");
     }
 }
 

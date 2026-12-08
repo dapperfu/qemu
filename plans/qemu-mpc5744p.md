@@ -113,6 +113,11 @@ intrinsics and the SPE2 encoding decision).
 Text extracts: `pdftotext -layout reference/X.pdf` into a scratch
 directory. `reference/` is untracked in both checkouts.
 
+Where a manual is not already in `reference/`, download the
+manufacturer's document into `reference/`. Do not invent the behaviour
+a missing manual would have described. If the file cannot be
+downloaded, name the document and leave that behaviour unimplemented.
+
 | What | Where |
 | --- | --- |
 | MPC5744P memory map | MPC5744PRM Table 5-1 (overview), Table 5-4 (flash blocks, boot locations) |

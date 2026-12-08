@@ -299,7 +299,21 @@ The UARTs and CAN are not on the harness. They have host interfaces of
 their own: ``-serial`` for the LINFlexD the board wires to OpenSDA and to
 its LIN transceiver, and the ``canbusN`` machine properties for FlexCAN
 (:doc:`../devices/can`). The board connects them only where the netlist
-routes them to a powered transceiver.
+routes them to a powered transceiver. A CAN bus
+has two host endpoints, both ``-object`` on that bus.
+``can-host-socketcan`` binds it to a SocketCAN interface, ``can0`` or
+``vcan0``. Those are network interfaces, not ``/dev`` nodes.
+``can-host-candump`` writes every frame on the bus to a file in the
+``candump -l`` format::
+
+  qemu-system-ppc -M devkit-mpc5744p,canbus0=canbus0 \
+      -object can-bus,id=canbus0 \
+      -object can-host-socketcan,id=canhost0,if=vcan0,canbus=canbus0 \
+      -object can-host-candump,id=canlog0,file=vcan0.log,if=vcan0,canbus=canbus0 \
+      -kernel firmware.elf
+
+``canplayer`` and ``log2asc`` read ``vcan0.log``. ``candump -L`` prints
+the same lines. See :doc:`../devices/can`.
 
 ``scripts/e200_sil.py`` is a client for Python and a harness for the
 command line, with a stimulus runner and a machine-readable log::

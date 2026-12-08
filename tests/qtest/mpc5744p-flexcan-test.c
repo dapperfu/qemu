@@ -8,7 +8,8 @@
  * Expected values come from MPC5744PRM Rev. 6 chapter 37 (modes, message
  * buffer codes, receive masks, flags). CAN_0 and CAN_1 share one can-bus.
  * The machine has no boot image: it stays in static mode with the core
- * halted, which these registers do not depend on.
+ * halted, which these registers do not depend on. The candump log is the
+ * can-host-candump host endpoint (can-utils candump -l).
  *
  * Copyright (c) 2026 the e200 fork authors.
  *
@@ -48,6 +49,7 @@
 #define CS(code, dlc) (((code) << 24) | ((dlc) << 16))
 #define CS_SRR      0x00400000
 #define CS_IDE      0x00200000
+#define CS_RTR      0x00100000
 #define RX_EMPTY    0x4
 #define RX_FULL     0x2
 #define RX_OVERRUN  0x6
@@ -314,6 +316,105 @@ static void test_self_reception(void)
     qtest_quit(qts);
 }
 
+/*
+ * can-host-candump writes candump -l lines. The default interface name
+ * is can0; if= selects another. No receive buffer is armed: the log is
+ * the bus, not what a controller accepts.
+ */
+static void assert_candump_line(const char *line, const char *iface,
+                                const char *frame, long long *prev_us)
+{
+    const char *dot, *paren, *sp;
+    char got_if[32];
+    long long sec, usec, stamp;
+    int n;
+
+    g_assert_nonnull(line);
+    g_assert_cmpint(line[0], ==, '(');
+    dot = strchr(line, '.');
+    paren = dot ? strchr(dot, ')') : NULL;
+    g_assert_nonnull(dot);
+    g_assert_nonnull(paren);
+    g_assert_cmpint(dot - (line + 1), ==, 10);
+    g_assert_cmpint(paren - (dot + 1), ==, 6);
+
+    n = sscanf(line, "(%lld.%lld) %31s", &sec, &usec, got_if);
+    g_assert_cmpint(n, ==, 3);
+    g_assert_cmpint(usec, >=, 0);
+    g_assert_cmpint(usec, <=, 999999);
+    g_assert_cmpstr(got_if, ==, iface);
+
+    sp = strrchr(line, ' ');
+    g_assert_nonnull(sp);
+    g_assert_cmpstr(sp + 1, ==, frame);
+
+    stamp = sec * 1000000 + usec;
+    g_assert_cmpint(stamp, >=, *prev_us);
+    *prev_us = stamp;
+}
+
+static void assert_candump_file(const char *path, const char *iface,
+                                const char *const *frames, int nframes)
+{
+    g_autofree char *contents = NULL;
+    g_auto(GStrv) lines = NULL;
+    GError *err = NULL;
+    long long prev_us = -1;
+    int i;
+
+    g_assert_true(g_file_get_contents(path, &contents, NULL, &err));
+    g_assert_no_error(err);
+    lines = g_strsplit(contents, "\n", -1);
+    /* A trailing newline produces one empty string after the last frame. */
+    g_assert_cmpint(g_strv_length(lines), ==, nframes + 1);
+    g_assert_cmpstr(lines[nframes], ==, "");
+    for (i = 0; i < nframes; i++) {
+        assert_candump_line(lines[i], iface, frames[i], &prev_us);
+    }
+}
+
+static void test_candump_log(void)
+{
+    g_autofree char *path_a = g_strdup_printf("%s/qemu-candump-%u-a.log",
+                                              g_get_tmp_dir(),
+                                              (unsigned)getpid());
+    g_autofree char *path_b = g_strdup_printf("%s/qemu-candump-%u-b.log",
+                                              g_get_tmp_dir(),
+                                              (unsigned)getpid());
+    g_autofree char *args = g_strdup_printf(
+        "-object can-bus,id=bus "
+        "-object can-host-candump,id=loga,canbus=bus,file=%s "
+        "-object can-host-candump,id=logb,canbus=bus,file=%s,if=vcan0 "
+        "-M devkit-mpc5744p,canbus0=bus",
+        path_a, path_b);
+    static const char *frames[] = {
+        "000#",
+        "005#ABCD",
+        "123#1122334455667788",
+        "010#R",
+        "011#R4",
+        "1ABCDEF0#010203",
+    };
+    QTestState *qts;
+
+    g_unlink(path_a);
+    g_unlink(path_b);
+    qts = qtest_init(args);
+    wr(qts, CAN0, MCR, MCR_RUN);
+    can_send(qts, CAN0, 0, 0, STD(0x000), 0, 0, 0);
+    can_send(qts, CAN0, 0, 0, STD(0x005), 2, 0xABCD0000, 0);
+    can_send(qts, CAN0, 0, 0, STD(0x123), 8, 0x11223344, 0x55667788);
+    can_send(qts, CAN0, 0, CS_RTR, STD(0x010), 0, 0, 0);
+    can_send(qts, CAN0, 0, CS_RTR, STD(0x011), 4, 0, 0);
+    can_send(qts, CAN0, 0, CS_IDE | CS_SRR, 0x1ABCDEF0, 3, 0x01020300, 0);
+    qtest_quit(qts);
+
+    assert_candump_file(path_a, "can0", frames, G_N_ELEMENTS(frames));
+    assert_candump_file(path_b, "vcan0", frames, G_N_ELEMENTS(frames));
+    g_unlink(path_a);
+    g_unlink(path_b);
+}
+
 /* Firmware fills the data field byte by byte */
 static void test_byte_writes(void)
 {
@@ -348,5 +449,6 @@ int main(int argc, char **argv)
                    test_send_after_freeze);
     qtest_add_func("/mpc5744p-flexcan/self-reception", test_self_reception);
     qtest_add_func("/mpc5744p-flexcan/byte-writes", test_byte_writes);
+    qtest_add_func("/mpc5744p-flexcan/candump-log", test_candump_log);
     return g_test_run();
 }

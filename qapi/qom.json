@@ -293,6 +293,24 @@
   'if': 'CONFIG_LINUX' }
 
 ##
+# @CanHostCandumpProperties:
+#     Properties for can-host-candump objects (e200 fork only).
+#
+# @file: candump log file, created or truncated at startup
+#
+# @if: SocketCAN name written in each log line.  This does not open a
+#     host interface (default: can0)
+#
+# @canbus: object ID of the can-bus object to record
+#
+# Since: 11.2
+##
+{ 'struct': 'CanHostCandumpProperties',
+  'data': { 'file': 'str',
+            '*if': 'str',
+            'canbus': 'str' } }
+
+##
 # @ColoCompareProperties:
 #     Properties for colo-compare objects.
 #
@@ -1260,6 +1278,7 @@
     'authz-pam',
     'authz-simple',
     'can-bus',
+    'can-host-candump',
     { 'name': 'can-host-socketcan',
       'if': 'CONFIG_LINUX' },
     'colo-compare',
@@ -1339,6 +1358,7 @@
       'authz-listfile':             'AuthZListFileProperties',
       'authz-pam':                  'AuthZPAMProperties',
       'authz-simple':               'AuthZSimpleProperties',
+      'can-host-candump':           'CanHostCandumpProperties',
       'can-host-socketcan':         { 'type': 'CanHostSocketcanProperties',
                                       'if': 'CONFIG_LINUX' },
       'colo-compare':               'ColoCompareProperties',

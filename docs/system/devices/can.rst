@@ -3,8 +3,9 @@ CAN Bus Emulation Support
 The CAN bus emulation provides mechanism to connect multiple
 emulated CAN controller chips together by one or multiple CAN buses
 (the controller device "canbus"  parameter). The individual buses
-can be connected to host system CAN API (at this time only Linux
-SocketCAN is supported).
+can be connected to the host. Linux SocketCAN (``can-host-socketcan``,
+interface ``can0`` or ``vcan0``) exchanges frames with the host, and
+``can-host-candump`` writes them to a candump log.
 
 The concept of buses is generic and different CAN controllers
 can be implemented.
@@ -196,6 +197,45 @@ bridged to host system ``can0`` interface::
 
 Note that in the Linux guest, bitrate for the FlexCAN device is ignored,
 but needs to be set via the ``ip`` command.
+
+Logging frames in candump format
+--------------------------------
+``can-host-candump`` is the second host endpoint on a ``can-bus``. It
+writes every frame on that bus to a file in the log format of
+``candump -l`` (can-utils), one frame per line::
+
+    (1697535023.000000) vcan0 123#1122334455667788
+
+``canplayer`` and ``log2asc`` read that file. ``candump -L`` prints
+the same lines. ``file`` is the log, created or truncated when QEMU
+starts. ``if`` is the interface name in each line. It does not open a
+host interface, and it is not a ``/dev`` path: ``can0`` and ``vcan0``
+are SocketCAN network interfaces. The default name is ``can0``.
+
+The same bus carries both endpoints. ``can-host-socketcan`` joins a
+real interface (``if=can0``) or a virtual one (``if=vcan0``), and
+``can-host-candump`` records what that bus carries::
+
+    -object can-bus,id=canbus0 \
+    -object can-host-socketcan,id=canhost0,if=vcan0,canbus=canbus0 \
+    -object can-host-candump,id=canlog0,file=vcan0.log,if=vcan0,canbus=canbus0
+
+A host interface is brought up as in the SocketCAN section above
+(``ip link set can0 type can bitrate 1000000`` and ``ip link set can0 up``,
+or ``ip link add dev vcan0 type vcan`` and ``ip link set vcan0 up``).
+The log needs none of that. Either endpoint can be left off.
+
+On the DEVKIT-MPC5744P machine the three FlexCAN controllers use the
+``canbus0``, ``canbus1`` and ``canbus2`` properties::
+
+    qemu-system-ppc -M devkit-mpc5744p,canbus0=canbus0 \
+      -object can-bus,id=canbus0 \
+      -object can-host-socketcan,id=canhost0,if=vcan0,canbus=canbus0 \
+      -object can-host-candump,id=canlog0,file=vcan0.log,if=vcan0,canbus=canbus0 \
+      -kernel firmware.elf
+
+``can-host-candump`` belongs to the e200 fork and is not an upstream
+QEMU object.
 
 Links to other resources
 ------------------------
