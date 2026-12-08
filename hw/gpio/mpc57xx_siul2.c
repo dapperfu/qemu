@@ -40,12 +40,24 @@
  * while the GPIO function drives the pad, else the internal pull, else
  * 0, as before there was a board model. "pad-out" follows the level.
  *
+ * Module ports (MPC5744PRM Figures 16-2 and 16-3, Tables 4-7 and 4-9):
+ * every module output of the pin table has an input line through which
+ * the module gives its level, and every IMCR an output line with the
+ * level of the pad it selects. A pad whose MSCR selects a module output
+ * with OBE set drives what the module gives, after MSCR[INV]; MSCR[ODE]
+ * turns a high level into an open drain. A module input follows the
+ * input buffer of the pad IMCR[SSS] selects, after IMCR[INV]; SSS 0000
+ * is "Disable" (Table 4-9), and so is a pad with IBE clear: the manual
+ * gives no level for a disabled input, and the model gives 0. Two more
+ * lines tell a module whether its output reaches any pad and whether its
+ * input comes from one, which is what gates the UART and CAN traffic
+ * that goes over QEMU backends instead of pin edges. A module that has
+ * no model, or does not give its level, leaves its pads at DRIVE_PERIPH,
+ * with no level the SIUL2 knows.
+ *
  * Not modelled: the glitch filters (IFER0, IFMCRn and IFCPR keep their
  * value and every edge passes), DMA requests (DIRSR0), the register
- * protection, the transfer error on a reserved offset, and the signals of
- * the other modules: a pad that an MSCR hands to a module shows as
- * driven by that module, at no level the SIUL2 knows (DRIVE_PERIPH), and
- * the modules do not look at the IMCRs.
+ * protection and the transfer error on a reserved offset.
  *
  * Copyright (c) 2026 the e200 fork authors.
  *
@@ -106,6 +118,11 @@
 #define EXT_UNDEFINED   MPC57XX_SIUL2_LEVEL_UNDEFINED
 #define EXT_FLOAT       3
 
+/* module_level[] before the module first gives a level */
+#define MODULE_UNKNOWN  3
+/* out_routed[], in_level[], in_routed[]: the value has been sent */
+#define LINE_SENT       2
+
 #define PAD(port, n)    MPC57XX_SIUL2_PAD(port, n)
 
 #include "mpc5744p_pinmux.c.inc"
@@ -158,6 +175,40 @@ static uint8_t siul2_pdo_mask(MPC57xxSIUL2State *s, unsigned idx)
     return pads >= 8 ? 0xff : pads <= 0 ? 0 : 0xff << (8 - pads);
 }
 
+/*
+ * Reference: reference/MPC5744PRM.pdf
+ * Revision: Rev. 6, 06/2016
+ * Section: 16.2.11 SIUL2_MSCRn (OBE, ODE, INV, SSS)
+ * Table: 4-7 Pin muxing
+ * Implementation notes: the output of the module that MSCR[SSS] selects
+ * goes to the pad through INV ("Inverts the signal selected by SSS before
+ * transmitting it to the associated destination"); with ODE set a high
+ * level leaves the pad undriven. A module output that is off (a FlexPWM
+ * output with its enable clear) drives nothing either.
+ */
+static uint8_t siul2_module_drive(MPC57xxSIUL2State *s, unsigned pad)
+{
+    MPC57xxSIUL2Class *c = siul2_class(s);
+    uint32_t mscr = s->mscr[pad];
+    int m = c->pad_module_out[pad][mscr & MSCR_SSS];
+    uint8_t level = m >= 0 ? s->module_level[m] : MODULE_UNKNOWN;
+    bool out;
+
+    if (level == MODULE_UNKNOWN) {
+        return MPC57XX_SIUL2_DRIVE_PERIPH;
+    }
+    if (level == MPC57XX_SIUL2_MODULE_HIZ) {
+        return MPC57XX_SIUL2_DRIVE_MODULE | MPC57XX_SIUL2_DRIVE_NONE;
+    }
+    out = level ^ !!(mscr & c->mscr_wmask & MSCR_INV);
+    if (!out) {
+        return MPC57XX_SIUL2_DRIVE_MODULE | MPC57XX_SIUL2_DRIVE_LOW;
+    }
+    return MPC57XX_SIUL2_DRIVE_MODULE | ((mscr & MSCR_ODE) ?
+                                         MPC57XX_SIUL2_DRIVE_NONE :
+                                         MPC57XX_SIUL2_DRIVE_HIGH);
+}
+
 /* What the pad puts on its net (MPC57XX_SIUL2_DRIVE_* bits) */
 static uint8_t siul2_drive(MPC57xxSIUL2State *s, unsigned pad)
 {
@@ -173,7 +224,7 @@ static uint8_t siul2_drive(MPC57xxSIUL2State *s, unsigned pad)
     }
     if ((mscr & MSCR_OBE) && !c->pad[pad]->input_only) {
         if (mscr & MSCR_SSS) {
-            drive = MPC57XX_SIUL2_DRIVE_PERIPH;
+            drive = siul2_module_drive(s, pad);
         } else {
             bool out = siul2_pdo(s, pad) ^ !!(mscr & c->mscr_wmask &
                                               MSCR_INV);
@@ -254,6 +305,38 @@ void mpc57xx_siul2_pad_info(MPC57xxSIUL2State *s, unsigned pad,
     info->level = s->level[pad];
 }
 
+int mpc57xx_siul2_module_out(MPC57xxSIUL2State *s, const char *module,
+                             const char *signal)
+{
+    MPC57xxSIUL2Class *c = siul2_class(s);
+    unsigned i;
+
+    for (i = 0; i < c->num_module_out; i++) {
+        if (!strcmp(c->module_out[i]->module, module) &&
+            !strcmp(c->module_out[i]->signal, signal)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+int mpc57xx_siul2_module_in(MPC57xxSIUL2State *s, const char *module,
+                            const char *signal)
+{
+    MPC57xxSIUL2Class *c = siul2_class(s);
+    size_t i;
+
+    for (i = 0; i < c->num_inputs; i++) {
+        const MPC57xxInputFunction *f = &c->inputs[i];
+
+        if (!strcmp(f->module, module) && !strcmp(f->signal, signal) &&
+            f->imcr >= c->imcr_first) {
+            return f->imcr - c->imcr_first;
+        }
+    }
+    return -1;
+}
+
 int mpc57xx_siul2_input_pad(MPC57xxSIUL2State *s, const char *module,
                             const char *signal)
 {
@@ -284,15 +367,9 @@ void mpc57xx_siul2_set_undefined_read(MPC57xxSIUL2State *s,
 static int siul2_imcr_pad(MPC57xxSIUL2State *s, unsigned imcr)
 {
     MPC57xxSIUL2Class *c = siul2_class(s);
-    unsigned sss = s->imcr[imcr - c->imcr_first] & IMCR_SSS;
-    size_t i;
+    unsigned idx = imcr - c->imcr_first;
 
-    for (i = 0; i < c->num_inputs; i++) {
-        if (c->inputs[i].imcr == imcr && c->inputs[i].sss == sss) {
-            return c->inputs[i].mscr;
-        }
-    }
-    return -1;
+    return c->imcr_pad[idx][s->imcr[idx] & IMCR_SSS];
 }
 
 static uint32_t siul2_req_inputs(MPC57xxSIUL2State *s)
@@ -324,10 +401,60 @@ static void siul2_update_irqs(MPC57xxSIUL2State *s)
     }
 }
 
+static void siul2_send(qemu_irq irq, uint8_t *sent, bool val)
+{
+    if (*sent != (LINE_SENT | val)) {
+        *sent = LINE_SENT | val;
+        qemu_set_irq(irq, val);
+    }
+}
+
 /*
- * Bring the pads, the edge flags and the requests up to date. Telling the
- * board what a pad drives can make the board give a new level back at
- * once, through pad-in: that only asks for another pass.
+ * Reference: reference/MPC5744PRM.pdf
+ * Revision: Rev. 6, 06/2016
+ * Section: 16.2.11 SIUL2_MSCRn, 16.2.12 SIUL2_IMCRn, 4.3.6 Peripheral
+ * input muxing
+ * Table: 4-7 Pin muxing, 4-9 Peripheral muxing, 4-17 IMCR defaults
+ * Implementation notes: a module output reaches a pad when the pad's
+ * MSCR[SSS] selects it and OBE is set; a module input comes from the pad
+ * its IMCR[SSS] selects, through that pad's input buffer (IBE) and
+ * IMCR[INV]. IMCR[SSS] 0000, the reset value, is "Disable".
+ */
+static void siul2_update_modules(MPC57xxSIUL2State *s)
+{
+    MPC57xxSIUL2Class *c = siul2_class(s);
+    bool routed[MPC57XX_SIUL2_MAX_MODULE_OUT] = { false };
+    unsigned pad, i;
+
+    for (pad = 0; pad < c->num_pads; pad++) {
+        uint32_t mscr = s->mscr[pad];
+        int m = c->pad_module_out[pad][mscr & MSCR_SSS];
+
+        if (m >= 0 && c->pad[pad] && (mscr & MSCR_OBE) &&
+            !c->pad[pad]->input_only && !siul2_null_state(s, pad)) {
+            routed[m] = true;
+        }
+    }
+    for (i = 0; i < c->num_module_out; i++) {
+        siul2_send(s->module_out_routed[i], &s->out_routed[i], routed[i]);
+    }
+    for (i = 0; i < c->num_imcr; i++) {
+        int p = c->imcr_pad[i][s->imcr[i] & IMCR_SSS];
+        bool in = p >= 0 && (s->mscr[p] & MSCR_IBE) &&
+                  !siul2_null_state(s, p);
+        bool inv = s->imcr[i] & c->imcr_wmask & IMCR_INV;
+
+        siul2_send(s->module_in_routed[i], &s->in_routed[i], in);
+        siul2_send(s->module_in[i], &s->in_level[i],
+                   in && (siul2_pdi(s, p, false) != inv));
+    }
+}
+
+/*
+ * Bring the pads, the module ports, the edge flags and the requests up
+ * to date. Telling the board what a pad drives can make the board give a
+ * new level back at once, through pad-in, and a module told of a new
+ * input can give a new output: either only asks for another pass.
  */
 static void siul2_update(MPC57xxSIUL2State *s, bool detect_edges)
 {
@@ -360,6 +487,7 @@ static void siul2_update(MPC57xxSIUL2State *s, bool detect_edges)
                              level);
             }
         }
+        siul2_update_modules(s);
     } while (s->update_again);
     s->updating = false;
 
@@ -389,6 +517,18 @@ static void siul2_pad_in(void *opaque, int pad, int level)
         s->ext[pad] = level ? EXT_HIGH : EXT_LOW;
     }
     siul2_update(s, true);
+}
+
+static void siul2_module_out_in(void *opaque, int n, int level)
+{
+    MPC57xxSIUL2State *s = opaque;
+    uint8_t v = level == MPC57XX_SIUL2_MODULE_HIZ ? MPC57XX_SIUL2_MODULE_HIZ :
+                !!level;
+
+    if (s->module_level[n] != v) {
+        s->module_level[n] = v;
+        siul2_update(s, true);
+    }
 }
 
 static hwaddr siul2_end(MPC57xxSIUL2State *s, hwaddr base, unsigned width,
@@ -715,7 +855,14 @@ static void siul2_reset_enter(Object *obj, ResetType type)
     for (i = 0; i < c->num_pads; i++) {
         s->mscr[i] = c->pad[i] ? c->mscr_reset : 0;
     }
-    /* What the board puts on the pads is not the chip's to reset */
+    /* Send every module port line again in the hold phase */
+    memset(s->out_routed, 0, sizeof(s->out_routed));
+    memset(s->in_level, 0, sizeof(s->in_level));
+    memset(s->in_routed, 0, sizeof(s->in_routed));
+    /*
+     * What the board puts on the pads, and what the modules give, is not
+     * the SIUL2's to reset
+     */
 }
 
 static void siul2_reset_hold(Object *obj, ResetType type)
@@ -743,7 +890,17 @@ static void siul2_init(Object *obj)
                              c->num_pads);
     qdev_init_gpio_out_named(dev, s->pad_drive, MPC57XX_SIUL2_PAD_DRIVE,
                              c->num_pads);
+    qdev_init_gpio_in_named(dev, siul2_module_out_in,
+                            MPC57XX_SIUL2_MODULE_OUT, c->num_module_out);
+    qdev_init_gpio_out_named(dev, s->module_out_routed,
+                             MPC57XX_SIUL2_MODULE_OUT_ROUTED,
+                             c->num_module_out);
+    qdev_init_gpio_out_named(dev, s->module_in, MPC57XX_SIUL2_MODULE_IN,
+                             c->num_imcr);
+    qdev_init_gpio_out_named(dev, s->module_in_routed,
+                             MPC57XX_SIUL2_MODULE_IN_ROUTED, c->num_imcr);
     memset(s->ext, EXT_FLOAT, sizeof(s->ext));
+    memset(s->module_level, MODULE_UNKNOWN, sizeof(s->module_level));
     s->midr1 = c->midr1;
     s->midr2 = c->midr2;
     for (i = 0; i < c->num_pads; i++) {
@@ -756,8 +913,8 @@ static void siul2_init(Object *obj)
 
 static const VMStateDescription vmstate_siul2 = {
     .name = TYPE_MPC57XX_SIUL2,
-    .version_id = 2,
-    .minimum_version_id = 2,
+    .version_id = 3,
+    .minimum_version_id = 3,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(disr, MPC57xxSIUL2State),
         VMSTATE_UINT32(direr, MPC57xxSIUL2State),
@@ -781,6 +938,14 @@ static const VMStateDescription vmstate_siul2 = {
         VMSTATE_UINT8_ARRAY(drive, MPC57xxSIUL2State,
                             MPC57XX_SIUL2_MAX_PADS),
         VMSTATE_UINT32(req, MPC57xxSIUL2State),
+        VMSTATE_UINT8_ARRAY(module_level, MPC57xxSIUL2State,
+                            MPC57XX_SIUL2_MAX_MODULE_OUT),
+        VMSTATE_UINT8_ARRAY(out_routed, MPC57xxSIUL2State,
+                            MPC57XX_SIUL2_MAX_MODULE_OUT),
+        VMSTATE_UINT8_ARRAY(in_level, MPC57xxSIUL2State,
+                            MPC57XX_SIUL2_MAX_IMCR),
+        VMSTATE_UINT8_ARRAY(in_routed, MPC57xxSIUL2State,
+                            MPC57XX_SIUL2_MAX_IMCR),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -801,17 +966,51 @@ static void siul2_class_init(ObjectClass *klass, const void *data)
     device_class_set_props(dc, siul2_properties);
 }
 
+/* A function the pad drives for a module, not a GPIO or an input */
+static bool siul2_is_module_output(const MPC57xxPadFunction *f)
+{
+    return f->sss && strchr(f->dir, 'O') &&
+           !g_str_has_prefix(f->module, "SIUL2");
+}
+
 /* Index the chip's pin table */
 static void siul2_class_tables(MPC57xxSIUL2Class *c)
 {
     size_t i;
+    unsigned m;
 
+    memset(c->pad_module_out, -1, sizeof(c->pad_module_out));
+    memset(c->imcr_pad, -1, sizeof(c->imcr_pad));
     for (i = 0; i < c->num_pad_rows; i++) {
         assert(c->pads[i].mscr < c->num_pads);
         c->pad[c->pads[i].mscr] = &c->pads[i];
     }
     for (i = 0; i < c->num_functions; i++) {
-        c->sss_valid[c->functions[i].mscr] |= 1u << c->functions[i].sss;
+        const MPC57xxPadFunction *f = &c->functions[i];
+
+        c->sss_valid[f->mscr] |= 1u << f->sss;
+        if (!siul2_is_module_output(f)) {
+            continue;
+        }
+        for (m = 0; m < c->num_module_out; m++) {
+            if (!strcmp(c->module_out[m]->module, f->module) &&
+                !strcmp(c->module_out[m]->signal, f->signal)) {
+                break;
+            }
+        }
+        if (m == c->num_module_out) {
+            assert(m < MPC57XX_SIUL2_MAX_MODULE_OUT);
+            c->module_out[c->num_module_out++] = f;
+        }
+        c->pad_module_out[f->mscr][f->sss] = m;
+    }
+    for (i = 0; i < c->num_inputs; i++) {
+        const MPC57xxInputFunction *f = &c->inputs[i];
+
+        if (f->imcr >= c->imcr_first &&
+            f->imcr < c->imcr_first + c->num_imcr) {
+            c->imcr_pad[f->imcr - c->imcr_first][f->sss] = f->mscr;
+        }
     }
 }
 

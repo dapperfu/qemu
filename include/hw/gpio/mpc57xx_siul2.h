@@ -64,6 +64,47 @@ OBJECT_DECLARE_TYPE(MPC57xxSIUL2State, MPC57xxSIUL2Class, MPC57XX_SIUL2)
 #define MPC57XX_SIUL2_PULL_UP       0x10
 #define MPC57XX_SIUL2_IBE           0x20    /* input buffer on */
 #define MPC57XX_SIUL2_NULL_STATE    0x40    /* reserved SSS: buffers off */
+/*
+ * Set with DRIVE_LOW, DRIVE_HIGH or DRIVE_NONE when a module output owns
+ * the pad and gives its level (see "module-out" below). A module that does
+ * not give its level leaves the pad at DRIVE_PERIPH, with this bit clear.
+ */
+#define MPC57XX_SIUL2_DRIVE_MODULE  0x80
+
+/*
+ * Module ports, the internal side of MPC5744PRM Figures 16-2 and 16-3.
+ *
+ * Each module output of the pin table (for example "TXD" of "LIN0") has:
+ *   "module-out"         an input line through which the module gives its
+ *                        level: 0, 1 or MPC57XX_SIUL2_MODULE_HIZ when its
+ *                        output driver is off. A pad whose MSCR[SSS]
+ *                        selects the signal and whose OBE is set drives
+ *                        that level (after MSCR[INV]) onto its net. Until
+ *                        the module first gives a level the pad stays at
+ *                        DRIVE_PERIPH, as for a module without a model.
+ *   "module-out-routed"  an output line, 1 while at least one pad selects
+ *                        the signal with its output buffer on, so that a
+ *                        module whose traffic has a native backend (UART,
+ *                        CAN) can tell whether it reaches a pin at all.
+ * Each IMCR (module input) has:
+ *   "module-in"          an output line, the level the module sees: the
+ *                        input buffer of the pad that IMCR[SSS] selects,
+ *                        after IMCR[INV]; 0 while it selects none.
+ *   "module-in-routed"   an output line, 1 while IMCR[SSS] selects a pad
+ *                        whose input buffer is on (MSCR[IBE]). IMCR[SSS]
+ *                        0000 is "Disable" (MPC5744PRM Table 4-9).
+ * The line numbers come from mpc57xx_siul2_module_out() and
+ * mpc57xx_siul2_module_in(). Every output line is sent again when the
+ * SIUL2 resets, so a module need not reset what it was last told.
+ */
+#define MPC57XX_SIUL2_MODULE_OUT        "module-out"
+#define MPC57XX_SIUL2_MODULE_OUT_ROUTED "module-out-routed"
+#define MPC57XX_SIUL2_MODULE_IN         "module-in"
+#define MPC57XX_SIUL2_MODULE_IN_ROUTED  "module-in-routed"
+
+#define MPC57XX_SIUL2_MODULE_HIZ    2       /* module output driver off */
+
+#define MPC57XX_SIUL2_MAX_MODULE_OUT    256
 
 /* One pad of the chip, from the manual's pin table */
 typedef struct MPC57xxPad {
@@ -128,6 +169,13 @@ struct MPC57xxSIUL2Class {
     /* Built from the tables when the class is initialised */
     const MPC57xxPad *pad[MPC57XX_SIUL2_MAX_PADS];
     uint16_t sss_valid[MPC57XX_SIUL2_MAX_PADS];
+    /* The module outputs: the first function row of each */
+    const MPC57xxPadFunction *module_out[MPC57XX_SIUL2_MAX_MODULE_OUT];
+    unsigned num_module_out;
+    /* The module output that MSCR[SSS] gives a pad, or -1 */
+    int16_t pad_module_out[MPC57XX_SIUL2_MAX_PADS][16];
+    /* The pad that IMCR[SSS] selects, or -1; indexed from imcr_first */
+    int16_t imcr_pad[MPC57XX_SIUL2_MAX_IMCR][16];
 };
 
 struct MPC57xxSIUL2State {
@@ -164,6 +212,17 @@ struct MPC57xxSIUL2State {
     /* The REQ inputs after the IMCR selection, for the edge detection */
     uint32_t req;
 
+    /* Module ports (see "module-out" above) */
+    qemu_irq module_out_routed[MPC57XX_SIUL2_MAX_MODULE_OUT];
+    qemu_irq module_in[MPC57XX_SIUL2_MAX_IMCR];
+    qemu_irq module_in_routed[MPC57XX_SIUL2_MAX_IMCR];
+    /* What each module gives: 0, 1, MODULE_HIZ, or MODULE_UNKNOWN */
+    uint8_t module_level[MPC57XX_SIUL2_MAX_MODULE_OUT];
+    /* As last sent: bit 0 the level or routing, bit 1 set once sent */
+    uint8_t out_routed[MPC57XX_SIUL2_MAX_MODULE_OUT];
+    uint8_t in_level[MPC57XX_SIUL2_MAX_IMCR];
+    uint8_t in_routed[MPC57XX_SIUL2_MAX_IMCR];
+
     bool updating;
     bool update_again;
     void (*undefined_read)(void *opaque, unsigned pad);
@@ -179,6 +238,21 @@ void mpc57xx_siul2_pad_info(MPC57xxSIUL2State *s, unsigned pad,
 
 /* The pad that the input @signal of @module is connected to, or -1 */
 int mpc57xx_siul2_input_pad(MPC57xxSIUL2State *s, const char *module,
+                            const char *signal);
+
+/*
+ * The "module-out" and "module-out-routed" line of the output @signal of
+ * @module, as the pin table names them ("TXD", "LIN0"), or -1 when no pad
+ * can carry it
+ */
+int mpc57xx_siul2_module_out(MPC57xxSIUL2State *s, const char *module,
+                             const char *signal);
+
+/*
+ * The "module-in" and "module-in-routed" line of the input @signal of
+ * @module ("RXD", "LIN0"), or -1 when no IMCR selects it
+ */
+int mpc57xx_siul2_module_in(MPC57xxSIUL2State *s, const char *module,
                             const char *signal);
 
 /*
