@@ -7,7 +7,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-#define DEVKIT_MPC5744P_NETS_HASH "48d297295f277825"
+#define DEVKIT_MPC5744P_NETS_HASH "5ba9b98e6deaec93"
 
 static const E200BoardNet devkit_mpc5744p_rev_e1_nets[] = {
     { "3V3_SR1", -1, 3300 },
@@ -278,8 +278,8 @@ static const E200BoardConn devkit_mpc5744p_rev_e1_conns[] = {
     { "P110-4", 148, E200_BOARD_CONN_BUS },
     { "P111-1", 149, E200_BOARD_CONN_BUS },
     { "P111-2", 150, E200_BOARD_CONN_BUS },
-    { "P111-3", -1, E200_BOARD_CONN_UNRESOLVED },
-    { "P111-4", -1, E200_BOARD_CONN_UNRESOLVED },
+    { "P111-3", -1, E200_BOARD_CONN_NC },
+    { "P111-4", 6, E200_BOARD_CONN_GND },
 };
 
 static const E200BoardLed devkit_mpc5744p_rev_e1_leds[] = {

@@ -4,7 +4,8 @@
 # reference/DEVKIT-MPC5744P_RevE1_Schematic_SCH-29333.pdf; "sheet" is
 # its sheet number. Rev. B has no schematic here: it is unresolved.
 # Columns: revs record name net pad part pin attrs sheet note
-#   rail    a supply net: mv=<millivolts>
+#   rail    a supply net: mv=<millivolts>, source=<jumper that picks
+#           where it comes from>
 #   pad     the MCU pad <pad> is on board net <net> (144 LQFP). A net
 #           named after a pad (PA3) is that pad's net without a row
 #   mcupin  a dedicated MCU pin, not a SIUL2 port, on <net>
@@ -24,9 +25,9 @@
 #   uart    a UART bridge (OpenSDA) <part>, MCU-side pin <pin> on <net>
 #   device  another part on <net>: role=<what it does there>
 revs	record	name	net	pad	part	pin	attrs	sheet	note
-E1	rail	3V3_SR2	3V3_SR2	-	-	-	mv=3300	3	digital 3.3 V; J45 picks the SBC or USB regulator
-E1	rail	3V3_SR1	3V3_SR1	-	-	-	mv=3300	3	analog 3.3 V; J44 picks the source
-E1	rail	5V0_SR1	5V0_SR1	-	-	-	mv=5000	3	5 V for DEVKIT-COMM and FlexRay; J43 picks the source
+E1	rail	3V3_SR2	3V3_SR2	-	-	-	mv=3300,source=J45	3	digital 3.3 V; J45 picks the SBC or USB regulator
+E1	rail	3V3_SR1	3V3_SR1	-	-	-	mv=3300,source=J44	3	analog 3.3 V; J44 picks the source
+E1	rail	5V0_SR1	5V0_SR1	-	-	-	mv=5000,source=J43	3	5 V for DEVKIT-COMM and FlexRay; J43 picks the source
 E1	rail	VDD_AREF	VDD_AREF	-	-	-	mv=3300	1	ADC reference, VDD_HV_ARE0/1 3.3 V (sheet 1 power nets)
 E1	rail	EXT_PWR	EXT_PWR	-	-	-	mv=12000	1	12 V barrel jack, into the SBC MC33FS6522LAE
 E1	rail	EXT_HV_PWR	EXT_HV_PWR	-	-	-	mv=12000	10	EXT_PWR to the headers through J39
@@ -273,5 +274,5 @@ E1	conn	P110-3	VSUP3	-	P110	3	role=power	11	the SBC's Vsup3
 E1	conn	P110-4	LIN_BUS	-	P110	4	role=bus	11	SBC LIN pin
 E1	conn	P111-1	CANH	-	P111	1	role=bus	11	CAN connector
 E1	conn	P111-2	CANL	-	P111	2	role=bus	11
-E1	conn	P111-3	-	-	P111	3	role=unresolved	11	not legible in the schematic text or drawing
-E1	conn	P111-4	-	-	P111	4	role=unresolved	11	not legible in the schematic text or drawing
+E1	conn	P111-3	-	-	P111	3	role=nc	11	no-connect mark in the drawing
+E1	conn	P111-4	GND	-	P111	4	role=gnd	11

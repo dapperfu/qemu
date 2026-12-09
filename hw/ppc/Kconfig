@@ -182,6 +182,27 @@ config DEVKIT_MPC5744P
     select E200_LAB
     imply SSI_M25P80
 
+config MPC5748G_SOC
+    bool
+    select MPC5744P_LINFLEXD
+    select MPC5744P_PIT
+    select MPC5744P_FLEXCAN
+    select MPC5748G_INTC
+    select MPC5748G_MC_ME
+    select MPC5748G_SEMA42
+    select MPC57XX_SIUL2
+    select OR_IRQ
+    select E200_TESTDEV
+    select UNIMP
+
+config DEVKIT_MPC5748G
+    bool
+    default y
+    depends on PPC
+    select MPC5748G_SOC
+    select E200_SIL
+    select E200_BOARD
+
 config E500
     bool
     imply AT24C

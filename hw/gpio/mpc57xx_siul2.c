@@ -126,6 +126,7 @@
 #define PAD(port, n)    MPC57XX_SIUL2_PAD(port, n)
 
 #include "mpc5744p_pinmux.c.inc"
+#include "mpc5748g_pinmux.c.inc"
 
 static MPC57xxSIUL2Class *siul2_class(MPC57xxSIUL2State *s)
 {
@@ -1045,6 +1046,43 @@ static void mpc5744p_siul2_class_init(ObjectClass *klass, const void *data)
     siul2_class_tables(c);
 }
 
+static void mpc5748g_siul2_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+    MPC57xxSIUL2Class *c = MPC57XX_SIUL2_CLASS(klass);
+
+    dc->desc = "MPC5748G SIUL2 (e200 fork)";
+    c->chip = "mpc5748g";
+    c->num_pads = MPC5748G_SIUL2_NUM_PADS;
+    c->num_ports = 17;
+    /* IMCR0-511 (MPC5748GRM 15.2.12) */
+    c->imcr_first = 0;
+    c->num_imcr = 512;
+    /* IMCR144-175 connect EIRQ0-31 to their pads (IO Signal Table) */
+    c->eirq_imcr = 144;
+    /* 15.2.11 and 15.2.12: no INV bit in either register */
+    c->mscr_wmask = MSCR_COMMON;
+    c->imcr_wmask = IMCR_SSS;
+    c->mscr_reset = MSCR_SMC | MSCR_HYS;
+    /* 15.1.1: no error on the MSCR of a missing pad; 32-bit reads only */
+    c->no_pad_error = false;
+    c->mscr_word_read = true;
+    /*
+     * 15.2.1 and 15.2.2: part 0x5748, 176 LQFP (PKG 0b10001). The mask
+     * revision is set in the factory and the manual does not give it,
+     * so MAJOR_MASK and MINOR_MASK read 0.
+     */
+    c->midr1 = 0x57484400;
+    c->midr2 = 0x42004700;
+    c->pads = mpc5748g_pads;
+    c->num_pad_rows = ARRAY_SIZE(mpc5748g_pads);
+    c->functions = mpc5748g_pad_functions;
+    c->num_functions = ARRAY_SIZE(mpc5748g_pad_functions);
+    c->inputs = mpc5748g_input_functions;
+    c->num_inputs = ARRAY_SIZE(mpc5748g_input_functions);
+    siul2_class_tables(c);
+}
+
 static const TypeInfo siul2_types[] = {
     {
         .name          = TYPE_MPC57XX_SIUL2,
@@ -1058,6 +1096,10 @@ static const TypeInfo siul2_types[] = {
         .name          = TYPE_MPC5744P_SIUL2,
         .parent        = TYPE_MPC57XX_SIUL2,
         .class_init    = mpc5744p_siul2_class_init,
+    }, {
+        .name          = TYPE_MPC5748G_SIUL2,
+        .parent        = TYPE_MPC57XX_SIUL2,
+        .class_init    = mpc5748g_siul2_class_init,
     },
 };
 
