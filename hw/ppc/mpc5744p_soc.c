@@ -91,8 +91,6 @@ static const MPC5744PSlot mpc5744p_unimplemented[] = {
     { "adc_0",      0xFBE00000, 16 * KiB },
     { "adc_2",      0xFBE08000, 16 * KiB },
     { "srx_1",      0xFBE5C000, 16 * KiB },
-    { "dspi_2",     0xFBE70000, 16 * KiB },
-    { "dspi_3",     0xFBE74000, 16 * KiB },
     { "fccu",       0xFBF58000, 16 * KiB },
     { "dmamux_1",   0xFBF6C000, 16 * KiB },
     { "cmu",        0xFBFB0200, 0x140 },        /* CMU_0-4 */
@@ -115,8 +113,6 @@ static const MPC5744PSlot mpc5744p_unimplemented[] = {
     { "adc_3",      0xFFE0C000, 16 * KiB },
     { "flexray_0",  0xFFE50000, 16 * KiB },
     { "srx_0",      0xFFE5C000, 16 * KiB },
-    { "dspi_0",     0xFFE70000, 16 * KiB },
-    { "dspi_1",     0xFFE74000, 16 * KiB },
     { "stcu2",      0xFFF44000, 16 * KiB },
     { "memu",       0xFFF50000, 16 * KiB },
     { "crc_0",      0xFFF64000, 16 * KiB },
@@ -298,6 +294,11 @@ static void mpc5744p_soc_init(Object *obj)
     }
     object_initialize_child(obj, "mc_cgm", &s->cgm, TYPE_MPC5744P_CGM);
     object_initialize_child(obj, "siul2", &s->siul2, TYPE_MPC5744P_SIUL2);
+    for (i = 0; i < MPC5744P_NUM_DSPI; i++) {
+        g_autofree char *name = g_strdup_printf("dspi_%d", i);
+
+        object_initialize_child(obj, name, &s->dspi[i], TYPE_MPC57XX_DSPI);
+    }
 }
 
 /*
@@ -595,6 +596,35 @@ static void mpc5744p_soc_realize(DeviceState *dev, Error **errp)
     for (i = 0; i < MPC57XX_SIUL2_NUM_IRQS; i++) {
         sysbus_connect_irq(SYS_BUS_DEVICE(&s->siul2), i,
                            mpc5744p_intc_in(s, MPC5744P_IRQ_SIUL2_EIRQ0 + i));
+    }
+
+    /*
+     * DSPI_0-3 (Addendum 2.4.9: 8, 8, 4 and 4 PCS), clocked by
+     * PBRIDGEx_CLK (Figure 2-8), which is IRCOSC until MC_CGM is
+     * modelled; five vectors each, nine apart (Table 7-16)
+     */
+    for (i = 0; i < MPC5744P_NUM_DSPI; i++) {
+        static const hwaddr dspi_base[MPC5744P_NUM_DSPI] = {
+            MPC5744P_DSPI0_BASE, MPC5744P_DSPI1_BASE,
+            MPC5744P_DSPI2_BASE, MPC5744P_DSPI3_BASE,
+        };
+        SysBusDevice *spi = SYS_BUS_DEVICE(&s->dspi[i]);
+        int j;
+
+        qdev_prop_set_uint8(DEVICE(spi), "instance", i);
+        qdev_prop_set_uint8(DEVICE(spi), "num-pcs", i < 2 ? 8 : 4);
+        object_property_set_link(OBJECT(spi), "siul2", OBJECT(&s->siul2),
+                                 &error_abort);
+        qdev_connect_clock_in(DEVICE(spi), "clk", s->ircosc);
+        if (!sysbus_realize(spi, errp)) {
+            return;
+        }
+        sysbus_mmio_map(spi, 0, dspi_base[i]);
+        for (j = 0; j < MPC57XX_DSPI_NUM_IRQS; j++) {
+            sysbus_connect_irq(spi, j,
+                mpc5744p_intc_in(s, MPC5744P_IRQ_DSPI0 +
+                                    i * MPC5744P_IRQ_DSPI_STRIDE + j));
+        }
     }
 
     mpc5744p_soc_wire_pads(s);

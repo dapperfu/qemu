@@ -318,3 +318,7 @@ config E200_SIL
 
 config E200_BOARD
     bool
+
+config E200_LAB
+    bool
+    select E200_BOARD

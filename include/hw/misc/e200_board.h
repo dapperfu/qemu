@@ -207,10 +207,38 @@ typedef struct E200BoardPadOps {
      */
     uint16_t (*lqfp)(void *opaque, int pad);
     const char *(*ball)(void *opaque, int pad);
+    /*
+     * The module output that owns the pad now: true, with the module
+     * ("DSPI2") and signal ("SCK") as the pin table names them, while
+     * the pad's MSCR hands its output buffer to a module. May be NULL.
+     */
+    bool (*periph)(void *opaque, int pad, const char **module,
+                   const char **signal);
     void *opaque;
 } E200BoardPadOps;
 
-#define E200_BOARD_MAX_OBSERVERS 4
+#define E200_BOARD_MAX_OBSERVERS 16
+
+/*
+ * The level of a module output (e200_board_set_periph_output): 0, 1, or
+ * one of these. A pad that a module owns and whose output level is
+ * UNKNOWN shows as PERIPH, as for a module that does not model its pins.
+ */
+#define E200_BOARD_PERIPH_RELEASE   (-1)    /* driver off: open drain, Hi-Z */
+#define E200_BOARD_PERIPH_UNKNOWN   (-2)
+
+typedef struct E200BoardPeriphOutput {
+    char *module;
+    char *signal;
+    int level;
+} E200BoardPeriphOutput;
+
+/* A part that is not in the netlist and drives a net: a lab device */
+typedef struct E200BoardPartDrive {
+    int net;
+    char *owner;
+    E200BoardDrive drive;
+} E200BoardPartDrive;
 
 typedef struct E200BoardAnalogSink {
     int net;
@@ -244,6 +272,10 @@ struct E200BoardState {
     bool *led_lit;          /* by LED */
 
     qemu_irq *pad_in;       /* by net with a pad: level to the SIUL2 */
+    int *pad_in_level;      /* by pad line: the level last sent */
+
+    GArray *periph_outputs; /* E200BoardPeriphOutput */
+    GArray *part_drives;    /* E200BoardPartDrive */
 
     GArray *analog_sinks;
     E200BoardObserver *observer[E200_BOARD_MAX_OBSERVERS];
@@ -319,5 +351,39 @@ const char *e200_board_value_name(E200BoardValue v);
 const char *e200_board_cause_name(E200BoardCause c);
 const char *e200_board_fault_name(E200BoardFault f);
 bool e200_board_parse_fault(const char *name, E200BoardFault *f);
+E200BoardFault e200_board_fault(E200BoardState *s, int net);
+
+/* The net that @pad is on, or -1 */
+int e200_board_pad_net(E200BoardState *s, int pad);
+/*
+ * A net by the name a harness uses: "net:NAME", "conn:J1-2", "pad:PA3",
+ * or the bare net name, connector pin or pad name; -1 if none.
+ */
+int e200_board_find_signal(E200BoardState *s, const char *name);
+/* The board of the machine, or NULL if it has none */
+E200BoardState *e200_board_get(void);
+
+/*
+ * Module outputs. A module registers each output it models with the
+ * module and signal names of the chip's pin table and sets its level;
+ * the board puts that level on every pad whose MSCR routes the output,
+ * as a push-pull driver (0, 1) or none (RELEASE). Registering the same
+ * output again returns the same handle.
+ */
+int e200_board_add_periph_output(E200BoardState *s, const char *module,
+                                 const char *signal);
+void e200_board_set_periph_output(E200BoardState *s, int out, int level);
+/* The first net on which a pad routes output @out now, or -1 */
+int e200_board_periph_net(E200BoardState *s, int out);
+
+/*
+ * Parts outside the netlist (lab devices) that drive a net: each driver
+ * is a class 1 (STRONG) or class 3 (WEAK, a pull-up) source of its own,
+ * apart from the harness's drive (e200_board_drive) on the same net.
+ */
+int e200_board_add_part_drive(E200BoardState *s, int net,
+                              const char *owner);
+void e200_board_part_drive(E200BoardState *s, int drv,
+                           const E200BoardDrive *d);
 
 #endif

@@ -2,6 +2,12 @@ config PL022
     bool
     select SSI
 
+# e200 fork only
+config MPC57XX_DSPI
+    bool
+    select SSI
+    select E200_BOARD
+
 config SIFIVE_SPI
     bool
     select SSI

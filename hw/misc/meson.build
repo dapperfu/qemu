@@ -160,6 +160,9 @@ system_ss.add(when: 'CONFIG_MPC5744P_CGM', if_true: files('mpc5744p_cgm.c'))
 system_ss.add(when: 'CONFIG_E200_TESTDEV', if_true: files('e200_testdev.c'))
 system_ss.add(when: 'CONFIG_E200_SIL', if_true: files('e200_sil.c'))
 system_ss.add(when: 'CONFIG_E200_BOARD', if_true: files('e200_board.c'))
+system_ss.add(when: 'CONFIG_E200_LAB', if_true: files('e200_lab.c',
+                                                    'e200_lab_i2c.c',
+                                                    'e200_lab_spi.c'))
 
 system_ss.add(when: 'CONFIG_GRLIB', if_true: files('grlib_ahb_apb_pnp.c'))
 

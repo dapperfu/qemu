@@ -167,6 +167,7 @@ config MPC5744P_SOC
     select MPC5744P_FLEXPWM
     select MPC5744P_CGM
     select MPC57XX_SIUL2
+    select MPC57XX_DSPI
     select E200_TESTDEV
     select UNIMP
 
@@ -178,6 +179,8 @@ config DEVKIT_MPC5744P
     select LED
     select E200_SIL
     select E200_BOARD
+    select E200_LAB
+    imply SSI_M25P80
 
 config E500
     bool
