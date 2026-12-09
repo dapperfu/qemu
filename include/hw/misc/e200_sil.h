@@ -30,6 +30,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(E200SILState, E200_SIL)
 #define E200_SIL_MAX_LINE       65536
 /* The most requests that can wait for their time */
 #define E200_SIL_MAX_DEFERRED   4096
+/*
+ * What an EDGE_BATCH envelope adds to its edges; a batch is split so that
+ * no frame from QEMU is longer than E200_SIL_MAX_LINE either
+ */
+#define E200_SIL_BATCH_OVERHEAD 256
 
 /*
  * How messages are put into bytes and taken out of them. The protocol
@@ -78,6 +83,7 @@ typedef enum {
 typedef struct E200SILWave {
     bool active;
     int net;
+    int64_t seq;            /* of the WAVE, which CANCEL names */
     E200SILWaveShape shape;
     int64_t start_ns;
     int64_t period_ns;
@@ -122,16 +128,19 @@ struct E200SILState {
     bool batch;
     int64_t quantum_ns;
     GArray *batched;        /* QDict * of the edges since the last SYNC */
+    size_t batched_bytes;   /* their encoded length */
     uint32_t events;        /* OBSERVE events since the last SYNC */
 
-    /* Requests with a time still to come, by time and then by seq */
+    /*
+     * Requests with a time still to come, by time and then by seq, and
+     * the compact WAVE schedules, one per net that has a wave. One timer
+     * plays both, so that what is due at the same time takes effect in
+     * the order of the seq of its request, whatever its kind.
+     */
     QTAILQ_HEAD(, E200SILDeferred) deferred;
     unsigned num_deferred;
-    QEMUTimer deferred_timer;
-
-    /* Compact WAVE schedules, one per net that has a wave */
     E200SILWave *waves;     /* by net */
-    QEMUTimer wave_timer;
+    QEMUTimer plant_timer;
 
     /* Lockstep */
     bool running;           /* between CONTINUE and the next boundary */
@@ -143,8 +152,13 @@ struct E200SILState {
     VMChangeStateEntry *vmstate;
 
     bool *leds;             /* by LED: lit, as last reported */
+    uint32_t num_leds;
     bool reset_pending;     /* a RESET of the harness is under way */
     int64_t reset_seq;
+    uint32_t reset_generation;  /* resets of the machine so far */
+
+    /* Set while a harness is connected: its session cannot be migrated */
+    Error *migration_blocker;
 };
 
 typedef struct MPC57xxSIUL2State MPC57xxSIUL2State;

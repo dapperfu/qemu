@@ -19,10 +19,14 @@
 
 #include "qemu/osdep.h"
 #include "libqtest.h"
+#include "qobject/qbool.h"
 #include "qobject/qdict.h"
 #include "qobject/qjson.h"
 #include "qobject/qlist.h"
 #include "qobject/qstring.h"
+
+/* docs/system/ppc/e200-sil.rst, Framing */
+#define MAX_LINE    65536
 
 #define SIUL2       0xFFFC0000
 #define MSCR(n)     (SIUL2 + 0x240 + 4 * (n))
@@ -66,6 +70,10 @@ typedef struct Harness {
     int64_t seq;
     /* Messages read while waiting for a reply, for the next harness_recv */
     GQueue pending;
+    /* The length of the last line read, its line feed included */
+    size_t last_len;
+    /* When set, every message read goes here as JSON, without "session" */
+    GPtrArray *trace;
 } Harness;
 
 static void harness_connect(Harness *h)
@@ -81,21 +89,41 @@ static void harness_connect(Harness *h)
     h->seq = 0;
 }
 
-static Harness *harness_new(const char *extra)
+/* @extra goes on -M, @args on the command line */
+static Harness *harness_new_full(const char *extra, const char *args,
+                                 bool connect)
 {
     Harness *h = g_new0(Harness, 1);
-    g_autofree char *args = NULL;
+    g_autofree char *cmd = NULL;
 
     h->dir = g_dir_make_tmp("e200-sil-XXXXXX", NULL);
     g_assert_nonnull(h->dir);
     h->path = g_build_filename(h->dir, "sil", NULL);
-    args = g_strdup_printf("-M devkit-mpc5744p,sil=sil%s -chardev "
-                           "socket,id=sil,path=%s,server=on,wait=off",
-                           extra, h->path);
-    h->qts = qtest_init(args);
+    cmd = g_strdup_printf("-M devkit-mpc5744p,sil=sil%s -chardev "
+                          "socket,id=sil,path=%s,server=on,wait=off %s",
+                          extra, h->path, args);
+    h->qts = qtest_init(cmd);
     h->hash = map_hash(h->qts);
-    harness_connect(h);
+    h->fd = -1;
+    if (connect) {
+        harness_connect(h);
+    }
     return h;
+}
+
+static Harness *harness_new(const char *extra)
+{
+    return harness_new_full(extra, "", true);
+}
+
+/* Forget the messages that wait for harness_recv */
+static void harness_drain(Harness *h)
+{
+    QDict *msg;
+
+    while ((msg = g_queue_pop_head(&h->pending))) {
+        qobject_unref(msg);
+    }
 }
 
 static void harness_free(Harness *h)
@@ -115,12 +143,15 @@ static void harness_free(Harness *h)
     g_free(h);
 }
 
+static void harness_write_raw(Harness *h, const void *buf, size_t len)
+{
+    g_assert_cmpint(write(h->fd, buf, len), ==, len);
+}
+
 static void harness_write(Harness *h, const char *line)
 {
-    size_t len = strlen(line);
-
-    g_assert_cmpint(write(h->fd, line, len), ==, len);
-    g_assert_cmpint(write(h->fd, "\n", 1), ==, 1);
+    harness_write_raw(h, line, strlen(line));
+    harness_write_raw(h, "\n", 1);
 }
 
 /* Send a request: @fields is the rest of the object after v and seq */
@@ -157,9 +188,19 @@ static QDict *harness_read(Harness *h)
         }
         g_string_append_c(line, c);
     }
+    h->last_len = line->len + 1;
     msg = qobject_to(QDict, qobject_from_json(line->str, NULL));
     g_assert_nonnull(msg);
     g_assert_cmpint(qdict_get_int(msg, "v"), ==, 2);
+    if (h->trace) {
+        QDict *copy = qdict_clone_shallow(msg);
+        GString *json;
+
+        qdict_del(copy, "session");
+        json = qobject_to_json(QOBJECT(copy));
+        g_ptr_array_add(h->trace, g_string_free(json, false));
+        qobject_unref(copy);
+    }
     return msg;
 }
 
@@ -284,6 +325,88 @@ static void harness_continue(Harness *h, int64_t sync, int64_t ns)
     qtest_clock_step(h->qts, ns);
 }
 
+/* The entry of @list whose @key is @val */
+static QDict *find_entry(QList *list, const char *key, const char *val)
+{
+    QListEntry *e;
+
+    QLIST_FOREACH_ENTRY(list, e) {
+        QDict *d = qobject_to(QDict, qlist_entry_obj(e));
+
+        if (d && !g_strcmp0(qdict_get_try_str(d, key), val)) {
+            return d;
+        }
+    }
+    g_error("no %s %s", key, val);
+}
+
+static bool list_has_str(QList *list, const char *str)
+{
+    QListEntry *e;
+
+    QLIST_FOREACH_ENTRY(list, e) {
+        QString *qs = qobject_to(QString, qlist_entry_obj(e));
+
+        if (qs && !strcmp(qstring_get_str(qs), str)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* What READY says about the model beyond the signals */
+static void test_ready_caps(QDict *msg)
+{
+    QDict *core, *q, *r, *m, *tb;
+    QList *cores;
+
+    g_assert_cmpint(qdict_get_int(msg, "version"), ==, 2);
+    g_assert_cmpstr(qdict_get_str(msg, "machine"), ==, "devkit-mpc5744p");
+    /* The default core of the machine, one of it */
+    cores = qdict_get_qlist(msg, "cores");
+    g_assert_cmpint(qlist_size(cores), ==, 1);
+    core = qobject_to(QDict, qlist_peek(cores));
+    g_assert_cmpint(qdict_get_int(core, "index"), ==, 0);
+    g_assert_cmpstr(qdict_get_str(core, "model"), ==, "e200z4251n3");
+    g_assert_true(list_has_str(qdict_get_qlist(msg, "faults"), "open"));
+    g_assert_true(list_has_str(qdict_get_qlist(msg, "faults"),
+                               "analog_out_of_range"));
+    g_assert_cmpint(qlist_size(qdict_get_qlist(msg, "waves")), ==, 5);
+    g_assert_true(list_has_str(qdict_get_qlist(msg, "features"), "cancel"));
+
+    q = qdict_get_qdict(msg, "queues");
+    g_assert_cmpint(qdict_get_int(q, "deferred"), ==, 4096);
+    g_assert_cmpint(qdict_get_int(q, "deferred_used"), ==, 0);
+    g_assert_cmpint(qdict_get_int(q, "line"), ==, MAX_LINE);
+    g_assert_cmpint(qdict_get_int(q, "edge_batch_bytes"), ==, MAX_LINE);
+    tb = qdict_get_qdict(msg, "timebase");
+    g_assert_cmpint(qdict_get_int(tb, "resolution_ns"), ==, 1);
+    g_assert_cmpstr(qdict_get_str(tb, "order"), ==, "t,seq");
+
+    /* The power-on reset is the first */
+    r = qdict_get_qdict(msg, "reset");
+    g_assert_cmpint(qdict_get_int(r, "generation"), >=, 1);
+    g_assert_cmpstr(qdict_get_str(r, "on_machine_reset"), ==, "keep");
+    m = qdict_get_qdict(msg, "migration");
+    g_assert_false(qdict_get_bool(m, "while_attached"));
+    g_assert_cmpint(qlist_size(qdict_get_qlist(m, "reasons")), >=, 1);
+
+    /* J1-2 is a GPIO pad, RV1's wiper is on ADC1_AN6 at PE12, J2-13 GND */
+    g_assert_cmpstr(qdict_get_str(find_entry(qdict_get_qlist(msg, "conns"),
+                                             "id", "J1-2"), "fidelity"),
+                    ==, "edge");
+    g_assert_cmpstr(qdict_get_str(find_entry(qdict_get_qlist(msg, "pads"),
+                                             "pad", "PE12"), "fidelity"),
+                    ==, "analog");
+    g_assert_cmpstr(qdict_get_str(find_entry(qdict_get_qlist(msg, "conns"),
+                                             "id", "J2-13"), "fidelity"),
+                    ==, "rail");
+    /* The SBC's CAN transmit line (sheet 11) */
+    g_assert_cmpstr(qdict_get_str(find_entry(qdict_get_qlist(msg, "buses"),
+                                             "part", "SBC-CAN-TXD"), "kind"),
+                    ==, "can");
+}
+
 static void test_hello(void)
 {
     Harness *h = harness_new("");
@@ -302,6 +425,8 @@ static void test_hello(void)
                   "\"map_hash\":\"0000000000000000\"", "map_mismatch");
 
     msg = harness_hello(h, "");
+    /* READY is a frame like any other */
+    g_assert_cmpuint(h->last_len, <=, MAX_LINE);
     g_assert_cmpstr(qdict_get_str(msg, "board"), ==, "DEVKIT-MPC5744P");
     g_assert_cmpstr(qdict_get_str(msg, "rev"), ==, "E1");
     g_assert_cmpstr(qdict_get_str(msg, "soc"), ==, "MPC5744P");
@@ -333,6 +458,7 @@ static void test_hello(void)
         }
         g_assert_true(found);
     }
+    test_ready_caps(msg);
     qobject_unref(msg);
     harness_free(h);
 }
@@ -826,6 +952,675 @@ static void test_strict(void)
     harness_free(h);
 }
 
+/* A frame that is not one gives bad_json, and the stream goes on */
+static void expect_bad_frame(Harness *h, const void *buf, size_t len,
+                             const char *code)
+{
+    QDict *msg;
+
+    harness_write_raw(h, buf, len);
+    msg = harness_recv(h, "ERROR");
+    g_assert_cmpstr(qdict_get_str(msg, "code"), ==, code);
+    g_assert_true(qobject_type(qdict_get(msg, "ref")) == QTYPE_QNULL);
+    qobject_unref(msg);
+}
+
+static void test_framing(void)
+{
+    static const char bad_utf8[] = "{\"v\":2,\"seq\":0,\"type\":\"\xff\"}\n";
+    static const char nul[] = "{\"v\":2,\"seq\":0,\"type\":\"SAMPLE\","
+                              "\"id\":\"J1-2\"}\0garbage\n";
+    Harness *h = harness_new("");
+    g_autofree char *frame = NULL;
+    g_autofree char *head = NULL;
+    QDict *msg;
+    size_t i, pad;
+
+    harness_ready(h, "");
+    /* Not UTF-8, or a NUL that would cut the frame short */
+    expect_bad_frame(h, bad_utf8, sizeof(bad_utf8) - 1, "bad_json");
+    expect_bad_frame(h, nul, sizeof(nul) - 1, "bad_json");
+    /* One object a line, and an object at that */
+    expect_bad_frame(h, "{\"v\":2}{\"v\":2}\n", 16, "bad_json");
+    expect_bad_frame(h, "[1,2]\n", 6, "bad_json");
+    expect_bad_frame(h, "42\n", 3, "bad_json");
+
+    /* Exactly 65536 bytes with the line feed is a frame... */
+    head = g_strdup_printf("{\"v\":2,\"seq\":%" PRId64 ",\"type\":\"SAMPLE\","
+                           "\"id\":\"J1-2\"", h->seq);
+    pad = MAX_LINE - 1 - strlen(head) - 1;
+    frame = g_malloc(MAX_LINE + 1);
+    memcpy(frame, head, strlen(head));
+    memset(frame + strlen(head), ' ', pad);
+    frame[MAX_LINE - 2] = '}';
+    frame[MAX_LINE - 1] = '\n';
+    harness_write_raw(h, frame, MAX_LINE);
+    msg = harness_recv(h, "SAMPLE_RESULT");
+    g_assert_cmpint(qdict_get_int(msg, "ref"), ==, h->seq);
+    h->seq++;
+    qobject_unref(msg);
+    /* ...and one byte more is too long, whatever it says */
+    frame[MAX_LINE - 1] = ' ';
+    frame[MAX_LINE] = '\n';
+    expect_bad_frame(h, frame, MAX_LINE + 1, "line_too_long");
+
+    /* A frame in pieces is one frame */
+    g_free(head);
+    head = g_strdup_printf("{\"v\":2,\"seq\":%" PRId64 ",\"type\":\"SAMPLE\","
+                           "\"id\":\"J1-2\"}\n", h->seq);
+    for (i = 0; head[i]; i++) {
+        harness_write_raw(h, &head[i], 1);
+        g_usleep(1000);
+    }
+    msg = harness_recv(h, "SAMPLE_RESULT");
+    g_assert_cmpint(qdict_get_int(msg, "ref"), ==, h->seq);
+    h->seq++;
+    qobject_unref(msg);
+    harness_free(h);
+}
+
+/* Fields of the wrong type are refused, never taken for their default */
+static void test_fields(void)
+{
+    Harness *h = harness_new("");
+    g_autofree char *line = NULL;
+    QDict *msg;
+    int64_t seq;
+
+    harness_error(h, "\"type\":\"HELLO\",\"version\":2,\"mode\":1",
+                  "bad_request");
+    harness_error(h, "\"type\":\"HELLO\",\"version\":2,\"map_hash\":7",
+                  "bad_request");
+    harness_ready(h, "");
+    harness_error(h, "\"type\":5", "bad_request");
+    harness_error(h, "\"type\":\"DRIVE\",\"id\":\"J1-2\",\"value\":1,"
+                  "\"mode\":7", "bad_request");
+    harness_error(h, "\"type\":\"FAULT\",\"id\":\"J1-2\",\"fault\":1",
+                  "bad_request");
+    harness_error(h, "\"type\":\"WAVE\",\"id\":\"J1-2\",\"shape\":"
+                  "\"square\",\"period_ns\":1000,\"high_ns\":500,"
+                  "\"count\":1,\"release\":1", "bad_request");
+
+    /* Times: integers, not in the past, and a wave has to end in time */
+    harness_error(h, "\"type\":\"DRIVE\",\"id\":\"J1-2\",\"value\":1,"
+                  "\"t\":1.5", "bad_request");
+    harness_error(h, "\"type\":\"DRIVE\",\"id\":\"J1-2\",\"value\":1,"
+                  "\"t\":\"soon\"", "bad_request");
+    harness_error(h, "\"type\":\"DRIVE\",\"id\":\"J1-2\",\"value\":1,"
+                  "\"t\":18446744073709551616", "bad_request");
+    qtest_clock_step(h->qts, 10);
+    harness_error(h, "\"type\":\"DRIVE\",\"id\":\"J1-2\",\"value\":1,"
+                  "\"t\":-1", "late");
+    harness_error(h, "\"type\":\"WAVE\",\"id\":\"J1-2\",\"shape\":"
+                  "\"square\",\"period_ns\":1000000,\"high_ns\":500,"
+                  "\"count\":9223372036854775807", "out_of_range");
+    /* A FAULT for later is checked when it is sent, not when it is due */
+    harness_error(h, "\"type\":\"FAULT\",\"id\":\"J1-2\",\"fault\":"
+                  "\"melted\",\"t\":1000000", "bad_value");
+
+    /* Refs: CANCEL names something scheduled */
+    harness_error(h, "\"type\":\"CANCEL\"", "bad_request");
+    harness_error(h, "\"type\":\"CANCEL\",\"ref\":99999", "bad_ref");
+    harness_error(h, "\"type\":\"CANCEL\",\"ref\":0,\"t\":1000000",
+                  "bad_request");
+
+    /* A seq used twice: the second request is refused, the first stood */
+    seq = h->seq;
+    qobject_unref(harness_reply(h, "ACK", "\"type\":\"DRIVE\","
+                                "\"id\":\"J1-2\",\"value\":1"));
+    line = g_strdup_printf("{\"v\":2,\"seq\":%" PRId64 ",\"type\":\"DRIVE\","
+                           "\"id\":\"J1-2\",\"value\":0}", seq);
+    harness_write(h, line);
+    msg = harness_skip(h, "OBSERVE", "ERROR");
+    g_assert_cmpstr(qdict_get_str(msg, "code"), ==, "bad_seq");
+    g_assert_cmpint(qdict_get_int(msg, "ref"), ==, seq);
+    qobject_unref(msg);
+    msg = harness_reply(h, "SAMPLE_RESULT", "\"type\":\"SAMPLE\","
+                        "\"id\":\"J1-2\"");
+    g_assert_cmpstr(qdict_get_str(msg, "value"), ==, "high");
+    qobject_unref(msg);
+    harness_free(h);
+}
+
+/* A harness that goes away mid-frame or mid-quantum leaves nothing behind */
+static void test_disconnect_midframe(void)
+{
+    Harness *h = harness_new("");
+    int64_t t0, sync;
+    QDict *msg;
+
+    harness_ready(h, ",\"mode\":\"lockstep\",\"quantum_ns\":1000,"
+                  "\"observe\":\"batch\"");
+    msg = harness_recv(h, "SYNC");
+    t0 = qdict_get_int(msg, "t");
+    sync = qdict_get_int(msg, "seq");
+    qobject_unref(msg);
+    qobject_unref(harness_reply(h, "ACK", "\"type\":\"DRIVE\","
+                                "\"id\":\"J1-2\",\"value\":1,\"t\":%"
+                                PRId64, t0 + 100));
+    harness_continue(h, sync, 500);
+    /* The edge at t0 + 100 waits in the batch; half a frame follows */
+    harness_write_raw(h, "{\"v\":2,\"seq\":99,\"type\":\"SAM", 28);
+    close(h->fd);
+
+    harness_connect(h);
+    /* The half frame is gone: HELLO is the first frame of the session */
+    harness_ready(h, ",\"mode\":\"lockstep\",\"quantum_ns\":1000,"
+                  "\"observe\":\"batch\"");
+    msg = harness_recv(h, "SYNC");
+    sync = qdict_get_int(msg, "seq");
+    qobject_unref(msg);
+    harness_continue(h, sync, 1000);
+    /* The edges of the last session's quantum are not this session's */
+    msg = harness_recv(h, "SYNC");
+    g_assert_cmpint(qdict_get_int(msg, "events"), ==, 0);
+    qobject_unref(msg);
+    harness_free(h);
+}
+
+static void unref_dict(gpointer msg)
+{
+    qobject_unref((QDict *)msg);
+}
+
+typedef struct Reader {
+    Harness *h;
+    GAsyncQueue *busy;      /* gets a token when ERROR busy is read */
+    GPtrArray *msgs;        /* everything up to and with the SYNC */
+    GArray *lens;           /* the length of each */
+} Reader;
+
+/* A slow consumer: it reads one message at a time and dawdles */
+static gpointer reader_thread(gpointer opaque)
+{
+    Reader *r = opaque;
+
+    for (;;) {
+        QDict *msg = harness_read(r->h);
+        const char *type = qdict_get_str(msg, "type");
+
+        if (!strcmp(type, "ERROR")) {
+            g_assert_cmpstr(qdict_get_str(msg, "code"), ==, "busy");
+            g_async_queue_push(r->busy, GINT_TO_POINTER(1));
+            qobject_unref(msg);
+            continue;
+        }
+        g_ptr_array_add(r->msgs, msg);
+        g_array_append_val(r->lens, r->h->last_len);
+        if (!strcmp(type, "SYNC")) {
+            return NULL;
+        }
+        if (r->msgs->len % 64 == 0) {
+            g_usleep(2000);
+        }
+    }
+}
+
+/*
+ * 3000 edges in one quantum, many times what the socket buffers hold,
+ * read by a harness that is slow: QEMU waits for it, and every message
+ * arrives, in order, with the seq and t it had.
+ */
+static void run_backpressure(bool batch)
+{
+    Harness *h = harness_new("");
+    Reader r = { .h = h };
+    int rcvbuf = 4096;
+    int64_t t0, sync, last_seq = -1, last_t = -1, edges = 0;
+    g_autofree char *again = NULL;
+    GThread *thread;
+    QDict *msg;
+    int i;
+
+    harness_ready(h, batch ? ",\"mode\":\"lockstep\",\"quantum_ns\":2000000,"
+                  "\"observe\":\"batch\"" :
+                  ",\"mode\":\"lockstep\",\"quantum_ns\":2000000");
+    msg = harness_recv(h, "SYNC");
+    t0 = qdict_get_int(msg, "t");
+    sync = qdict_get_int(msg, "seq");
+    qobject_unref(msg);
+    qobject_unref(harness_reply(h, "ACK", "\"type\":\"WAVE\","
+                                "\"id\":\"J1-2\",\"shape\":\"square\","
+                                "\"period_ns\":1000,\"high_ns\":500,"
+                                "\"count\":1500,\"t\":%" PRId64, t0 + 1));
+    g_assert_cmpint(setsockopt(h->fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf,
+                               sizeof(rcvbuf)), ==, 0);
+
+    r.busy = g_async_queue_new();
+    r.msgs = g_ptr_array_new_with_free_func(unref_dict);
+    r.lens = g_array_new(false, false, sizeof(size_t));
+    thread = g_thread_new("slow-harness", reader_thread, &r);
+    again = g_strdup_printf("\"type\":\"CONTINUE\",\"ref\":%" PRId64, sync);
+    harness_send(h, "%s", again);
+    harness_send(h, "%s", again);
+    g_async_queue_pop(r.busy);
+    qtest_clock_step(h->qts, 2000000);
+    g_thread_join(thread);
+
+    for (i = 0; i < r.msgs->len; i++) {
+        QDict *m = g_ptr_array_index(r.msgs, i);
+        const char *type = qdict_get_str(m, "type");
+        int64_t seq = qdict_get_int(m, "seq");
+
+        g_assert_cmpuint(g_array_index(r.lens, size_t, i), <=, MAX_LINE);
+        if (!strcmp(type, "SYNC")) {
+            g_assert_cmpint(i, ==, r.msgs->len - 1);
+            g_assert_cmpint(qdict_get_int(m, "events"), ==, 3000);
+        } else if (!strcmp(type, "EDGE_BATCH")) {
+            QList *list = qdict_get_qlist(m, "edges");
+            QListEntry *e;
+
+            g_assert_true(batch);
+            /* Every batch but the last of the quantum says more */
+            g_assert_cmpint(qdict_get_bool(m, "more"), ==,
+                            i < r.msgs->len - 2);
+            /* An edge has its seq from when it happened, the batch after */
+            QLIST_FOREACH_ENTRY(list, e) {
+                QDict *edge = qobject_to(QDict, qlist_entry_obj(e));
+
+                if (last_seq >= 0) {
+                    g_assert_cmpint(qdict_get_int(edge, "seq"), ==,
+                                    last_seq + 1);
+                }
+                last_seq = qdict_get_int(edge, "seq");
+                g_assert_cmpint(qdict_get_int(edge, "t"), >=, last_t);
+                last_t = qdict_get_int(edge, "t");
+                edges++;
+            }
+        } else {
+            g_assert_false(batch);
+            g_assert_cmpstr(type, ==, "OBSERVE");
+            g_assert_cmpint(qdict_get_int(m, "t"), >=, last_t);
+            last_t = qdict_get_int(m, "t");
+            edges++;
+        }
+        /* Nothing is missing: every seq of QEMU is there, in order */
+        if (last_seq >= 0) {
+            g_assert_cmpint(seq, ==, last_seq + 1);
+        }
+        last_seq = seq;
+    }
+    g_assert_cmpint(edges, ==, 3000);
+    /* The last edge: the falling one of the last period */
+    g_assert_cmpint(last_t, ==, t0 + 1 + 1499 * 1000 + 500);
+    if (batch) {
+        /* 3000 OBSERVEs do not fit one frame: the batch was split */
+        g_assert_cmpint(r.msgs->len, >, 2);
+    }
+    g_ptr_array_free(r.msgs, true);
+    g_array_free(r.lens, true);
+    g_async_queue_unref(r.busy);
+    harness_free(h);
+}
+
+static void test_backpressure_events(void)
+{
+    run_backpressure(false);
+}
+
+static void test_backpressure_batch(void)
+{
+    run_backpressure(true);
+}
+
+/* Read up to the next SYNC; returns its seq and keeps what came before */
+static int64_t collect_quantum(Harness *h, GPtrArray *out)
+{
+    for (;;) {
+        QDict *msg = harness_read(h);
+
+        if (!strcmp(qdict_get_str(msg, "type"), "SYNC")) {
+            int64_t seq = qdict_get_int(msg, "seq");
+
+            qobject_unref(msg);
+            return seq;
+        }
+        g_ptr_array_add(out, msg);
+    }
+}
+
+/* Same-time order across kinds, cancellation, and what resets do */
+static void test_order_cancel(void)
+{
+    Harness *h = harness_new("");
+    g_autoptr(GPtrArray) got = g_ptr_array_new_with_free_func(unref_dict);
+    int64_t t0, sync, drive, wave, sample, fault, gen;
+    g_autofree char *again = NULL;
+    QDict *msg;
+    int i;
+
+    harness_ready(h, ",\"mode\":\"lockstep\",\"quantum_ns\":1000");
+    msg = harness_recv(h, "SYNC");
+    t0 = qdict_get_int(msg, "t");
+    sync = qdict_get_int(msg, "seq");
+    qobject_unref(msg);
+
+    /* At t0 + 500: a DRIVE, a WAVE starting, another DRIVE, by seq */
+    qobject_unref(harness_reply(h, "ACK", "\"type\":\"DRIVE\","
+                                "\"id\":\"J1-2\",\"value\":1,\"t\":%"
+                                PRId64, t0 + 500));
+    wave = h->seq;
+    qobject_unref(harness_reply(h, "ACK", "\"type\":\"WAVE\","
+                                "\"id\":\"J1-1\",\"shape\":\"square\","
+                                "\"period_ns\":200,\"high_ns\":100,"
+                                "\"count\":100,\"t\":%" PRId64, t0 + 500));
+    qobject_unref(harness_reply(h, "ACK", "\"type\":\"DRIVE\","
+                                "\"id\":\"J1-2\",\"value\":0,\"t\":%"
+                                PRId64, t0 + 500));
+    /* Scheduled, then thought better of */
+    drive = h->seq;
+    qobject_unref(harness_reply(h, "ACK", "\"type\":\"DRIVE\","
+                                "\"id\":\"J1-2\",\"value\":1,\"t\":%"
+                                PRId64, t0 + 700));
+    sample = harness_send(h, "\"type\":\"SAMPLE\",\"id\":\"J1-2\",\"t\":%"
+                          PRId64, t0 + 800);
+    fault = h->seq;
+    qobject_unref(harness_reply(h, "ACK", "\"type\":\"FAULT\","
+                                "\"id\":\"J1-2\",\"fault\":\"stuck_high\","
+                                "\"t\":%" PRId64, t0 + 900));
+    msg = harness_reply(h, "ACK", "\"type\":\"CANCEL\",\"ref\":%" PRId64,
+                        drive);
+    g_assert_cmpstr(qdict_get_str(msg, "cancelled"), ==, "DRIVE");
+    g_assert_cmpint(qdict_get_int(msg, "at"), ==, t0 + 700);
+    qobject_unref(msg);
+    again = g_strdup_printf("\"type\":\"CANCEL\",\"ref\":%" PRId64, drive);
+    harness_error(h, again, "bad_ref");
+    msg = harness_reply(h, "ACK", "\"type\":\"CANCEL\",\"ref\":%" PRId64,
+                        sample);
+    g_assert_cmpstr(qdict_get_str(msg, "cancelled"), ==, "SAMPLE");
+    qobject_unref(msg);
+    msg = harness_reply(h, "ACK", "\"type\":\"CANCEL\",\"ref\":%" PRId64,
+                        fault);
+    g_assert_cmpstr(qdict_get_str(msg, "cancelled"), ==, "FAULT");
+    qobject_unref(msg);
+
+    harness_continue(h, sync, 1000);
+    sync = collect_quantum(h, got);
+    /* t0 + 500: J1-2 high, the wave's first edge on PA11, J1-2 low */
+    for (i = 0; i < got->len; i++) {
+        msg = g_ptr_array_index(got, i);
+        g_assert_cmpstr(qdict_get_str(msg, "type"), ==, "OBSERVE");
+        g_assert_cmpint(qdict_get_int(msg, "t"), >=, t0 + 500);
+    }
+    msg = g_ptr_array_index(got, 0);
+    g_assert_cmpstr(qdict_get_str(msg, "id"), ==, "net:PA3");
+    g_assert_cmpstr(qdict_get_str(msg, "value"), ==, "high");
+    msg = g_ptr_array_index(got, 1);
+    g_assert_cmpstr(qdict_get_str(msg, "id"), ==, "net:PA11");
+    g_assert_cmpint(qdict_get_int(msg, "t"), ==, t0 + 500);
+    msg = g_ptr_array_index(got, 3);
+    g_assert_cmpstr(qdict_get_str(msg, "id"), ==, "net:PA3");
+    g_assert_cmpstr(qdict_get_str(msg, "value"), ==, "low");
+    g_assert_cmpint(qdict_get_int(msg, "t"), ==, t0 + 500);
+    /* No cancelled DRIVE at t0 + 700, no SAMPLE_RESULT, no fault */
+    for (i = 4; i < got->len; i++) {
+        msg = g_ptr_array_index(got, i);
+        g_assert_cmpstr(qdict_get_str(msg, "id"), !=, "net:PA3");
+    }
+
+    /* A wave that plays stops where it is */
+    msg = harness_reply(h, "ACK", "\"type\":\"CANCEL\",\"ref\":%" PRId64,
+                        wave);
+    g_assert_cmpstr(qdict_get_str(msg, "cancelled"), ==, "WAVE");
+    g_assert_true(qdict_get_bool(msg, "started"));
+    qobject_unref(msg);
+    g_ptr_array_set_size(got, 0);
+    harness_continue(h, sync, 1000);
+    sync = collect_quantum(h, got);
+    g_assert_cmpint(got->len, ==, 0);
+
+    /* RESET from the harness lets go of what it scheduled... */
+    qobject_unref(harness_reply(h, "ACK", "\"type\":\"DRIVE\","
+                                "\"id\":\"J1-2\",\"value\":1,\"t\":%"
+                                PRId64, t0 + 2500));
+    msg = harness_reply(h, "RESET_DONE", "\"type\":\"RESET\"");
+    gen = qdict_get_int(msg, "generation");
+    qobject_unref(msg);
+    harness_continue(h, sync, 1000);
+    g_ptr_array_set_size(got, 0);
+    sync = collect_quantum(h, got);
+    for (i = 0; i < got->len; i++) {
+        msg = g_ptr_array_index(got, i);
+        g_assert_cmpstr(qdict_get_str(msg, "id"), !=, "net:PA3");
+    }
+    qobject_unref(harness_reply(h, "ACK", "\"type\":\"DRIVE\","
+                                "\"id\":\"J1-2\",\"value\":1,\"t\":%"
+                                PRId64, t0 + 3500));
+    /* ...a reset of the machine does not: the plant is outside it */
+    qtest_qmp_assert_success(h->qts, "{ 'execute': 'system_reset' }");
+    msg = harness_skip(h, "OBSERVE", "RESET_DONE");
+    g_assert_cmpstr(qdict_get_str(msg, "cause"), ==, "machine");
+    g_assert_cmpint(qdict_get_int(msg, "generation"), ==, gen + 1);
+    qobject_unref(msg);
+    harness_drain(h);
+    harness_continue(h, sync, 1000);
+    msg = harness_observe(h, "net:PA3");
+    g_assert_cmpstr(qdict_get_str(msg, "value"), ==, "high");
+    g_assert_cmpstr(qdict_get_str(msg, "cause"), ==, "harness");
+    g_assert_cmpint(qdict_get_int(msg, "t"), ==, t0 + 3500);
+    qobject_unref(msg);
+
+    qobject_unref(harness_sync(h));
+
+    /* A wave that has not started lets go of nothing, release or not */
+    wave = h->seq;
+    qobject_unref(harness_reply(h, "ACK", "\"type\":\"WAVE\","
+                                "\"id\":\"J1-2\",\"shape\":\"square\","
+                                "\"period_ns\":200,\"high_ns\":100,"
+                                "\"count\":1,\"release\":true,\"t\":%"
+                                PRId64, t0 + 9000));
+    msg = harness_reply(h, "ACK", "\"type\":\"CANCEL\",\"ref\":%" PRId64,
+                        wave);
+    g_assert_false(qdict_get_bool(msg, "started"));
+    qobject_unref(msg);
+    msg = harness_reply(h, "SAMPLE_RESULT", "\"type\":\"SAMPLE\","
+                        "\"id\":\"J1-2\"");
+    g_assert_cmpstr(qdict_get_str(msg, "value"), ==, "high");
+    qobject_unref(msg);
+    harness_free(h);
+}
+
+/* One scenario; the messages of QEMU, all of them, in order */
+static GPtrArray *run_scenario(void)
+{
+    Harness *h = harness_new("");
+    GPtrArray *trace = g_ptr_array_new_with_free_func(g_free);
+    int64_t t0, sync;
+    QDict *msg;
+    int i;
+
+    h->trace = trace;
+    qtest_writel(h->qts, MSCR(PA3), MSCR_IBE);
+    harness_ready(h, ",\"mode\":\"lockstep\",\"quantum_ns\":1000");
+    msg = harness_recv(h, "SYNC");
+    t0 = qdict_get_int(msg, "t");
+    sync = qdict_get_int(msg, "seq");
+    qobject_unref(msg);
+    qobject_unref(harness_reply(h, "ACK", "\"type\":\"WAVE\","
+                                "\"id\":\"net:ADC1_AN6\",\"shape\":\"sine\","
+                                "\"period_ns\":2000,\"step_ns\":250,"
+                                "\"offset_uv\":1650000,\"amplitude_uv\":"
+                                "1000000,\"count\":2"));
+    qobject_unref(harness_reply(h, "ACK", "\"type\":\"WAVE\","
+                                "\"id\":\"J1-1\",\"shape\":\"square\","
+                                "\"period_ns\":300,\"high_ns\":100,"
+                                "\"count\":10,\"t\":%" PRId64, t0 + 250));
+    for (i = 0; i < 8; i++) {
+        qobject_unref(harness_reply(h, "ACK", "\"type\":\"DRIVE\","
+                                    "\"id\":\"J1-2\",\"value\":%d,\"t\":%"
+                                    PRId64, i & 1, t0 + 250 * (i + 1)));
+        harness_send(h, "\"type\":\"SAMPLE\",\"id\":\"net:ADC1_AN6\","
+                     "\"t\":%" PRId64, t0 + 250 * (i + 1));
+    }
+    for (i = 0; i < 4; i++) {
+        harness_continue(h, sync, 1000);
+        msg = harness_sync(h);
+        sync = qdict_get_int(msg, "seq");
+        qobject_unref(msg);
+    }
+    h->trace = NULL;
+    harness_free(h);
+    return trace;
+}
+
+/*
+ * The same firmware state, requests and configuration give the same
+ * messages, field for field, run after run
+ */
+static void test_determinism(void)
+{
+    g_autoptr(GPtrArray) a = run_scenario();
+    g_autoptr(GPtrArray) b = run_scenario();
+    int i;
+
+    g_assert_cmpint(a->len, >, 40);
+    g_assert_cmpint(a->len, ==, b->len);
+    for (i = 0; i < a->len; i++) {
+        g_assert_cmpstr(g_ptr_array_index(a, i), ==,
+                        g_ptr_array_index(b, i));
+    }
+}
+
+/* The reasons query-migrate gives that name @what */
+static int blocked_by(QTestState *qts, const char *what)
+{
+    QDict *rsp = qtest_qmp(qts, "{ 'execute': 'query-migrate' }");
+    QDict *ret = qdict_get_qdict(rsp, "return");
+    QList *reasons = qdict_haskey(ret, "blocked-reasons") ?
+                     qdict_get_qlist(ret, "blocked-reasons") : NULL;
+    QListEntry *e;
+    int n = 0;
+
+    if (reasons) {
+        QLIST_FOREACH_ENTRY(reasons, e) {
+            const char *r = qstring_get_str(qobject_to(QString,
+                                                       qlist_entry_obj(e)));
+
+            n += strstr(r, what) != NULL;
+        }
+    }
+    qobject_unref(rsp);
+    return n;
+}
+
+/* Wait for the disconnect to reach the bridge */
+static void wait_detached(Harness *h)
+{
+    int i;
+
+    for (i = 0; i < 3000 && blocked_by(h->qts, "a harness is attached");
+         i++) {
+        g_usleep(1000);
+    }
+    g_assert_cmpint(blocked_by(h->qts, "a harness is attached"), ==, 0);
+}
+
+static void test_migration_blocker(void)
+{
+    Harness *h = harness_new("");
+
+    /* The connection alone blocks: there is a session to lose */
+    g_assert_cmpint(blocked_by(h->qts, "a harness is attached"), ==, 1);
+    harness_ready(h, "");
+    close(h->fd);
+    wait_detached(h);
+    /* What is left of the bridge has a VMState */
+    g_assert_cmpint(blocked_by(h->qts, "e200-sil-bridge"), ==, 0);
+    harness_connect(h);
+    harness_ready(h, "");
+    g_assert_cmpint(blocked_by(h->qts, "a harness is attached"), ==, 1);
+    harness_free(h);
+}
+
+static void wait_migrated(QTestState *qts)
+{
+    for (;;) {
+        QDict *rsp = qtest_qmp(qts, "{ 'execute': 'query-migrate' }");
+        QDict *ret = qdict_get_qdict(rsp, "return");
+        const char *st = qdict_get_try_str(ret, "status");
+
+        g_assert_cmpstr(st, !=, "failed");
+        if (!g_strcmp0(st, "completed")) {
+            qobject_unref(rsp);
+            return;
+        }
+        qobject_unref(rsp);
+        g_usleep(1000);
+    }
+}
+
+/*
+ * The count of boundaries and of resets, and what the harness left on
+ * the board with on_disconnect hold, are there after a migration
+ */
+static void test_migration_roundtrip(void)
+{
+    Harness *src = harness_new("");
+    g_autofree char *file = g_build_filename(src->dir, "vm", NULL);
+    g_autofree char *incoming = g_strdup_printf("-incoming file:%s", file);
+    g_autofree char *uri = g_strdup_printf("file:%s", file);
+    g_autofree char *st = NULL;
+    Harness *dst;
+    int64_t sync, gen;
+    QDict *msg;
+    int i;
+
+    harness_ready(src, ",\"mode\":\"lockstep\",\"quantum_ns\":1000,"
+                  "\"on_disconnect\":\"hold\"");
+    msg = harness_recv(src, "SYNC");
+    sync = qdict_get_int(msg, "seq");
+    qobject_unref(msg);
+    msg = harness_reply(src, "RESET_DONE", "\"type\":\"RESET\"");
+    gen = qdict_get_int(msg, "generation");
+    qobject_unref(msg);
+    for (i = 0; i < 3; i++) {
+        harness_continue(src, sync, 1000);
+        msg = harness_sync(src);
+        sync = qdict_get_int(msg, "seq");
+        qobject_unref(msg);
+    }
+    qobject_unref(harness_reply(src, "ACK", "\"type\":\"DRIVE\","
+                                "\"id\":\"J1-2\",\"value\":1"));
+    close(src->fd);
+    wait_detached(src);
+    if (blocked_by(src->qts, "e200-board")) {
+        g_test_skip("the board nets (hw/misc/e200_board.c) have no "
+                    "VMState yet");
+        src->fd = -1;
+        harness_free(src);
+        return;
+    }
+    qtest_qmp_assert_success(src->qts, "{ 'execute': 'migrate', 'arguments':"
+                             " { 'uri': %s } }", uri);
+    wait_migrated(src->qts);
+
+    /* Connect once the state is in: a harness blocks migration */
+    dst = harness_new_full("", incoming, false);
+    for (;;) {
+        g_free(st);
+        st = runstate(dst->qts);
+        if (strcmp(st, "inmigrate")) {
+            break;
+        }
+        g_usleep(1000);
+    }
+    harness_connect(dst);
+    msg = harness_hello(dst, ",\"mode\":\"lockstep\",\"quantum_ns\":1000");
+    g_assert_cmpint(qdict_get_int(qdict_get_qdict(msg, "reset"),
+                                  "generation"), ==, gen);
+    qobject_unref(msg);
+    msg = harness_recv(dst, "SYNC");
+    g_assert_cmpint(qdict_get_int(msg, "boundary"), ==, 3);
+    qobject_unref(msg);
+    msg = harness_reply(dst, "SAMPLE_RESULT", "\"type\":\"SAMPLE\","
+                        "\"id\":\"J1-2\"");
+    g_assert_cmpstr(qdict_get_str(msg, "value"), ==, "high");
+    qobject_unref(msg);
+    harness_free(dst);
+    src->fd = -1;
+    harness_free(src);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -843,5 +1638,19 @@ int main(int argc, char **argv)
     qtest_add_func("/devkit-mpc5744p-sil/lockstep", test_lockstep);
     qtest_add_func("/devkit-mpc5744p-sil/batch", test_batch);
     qtest_add_func("/devkit-mpc5744p-sil/strict", test_strict);
+    qtest_add_func("/devkit-mpc5744p-sil/framing", test_framing);
+    qtest_add_func("/devkit-mpc5744p-sil/fields", test_fields);
+    qtest_add_func("/devkit-mpc5744p-sil/disconnect-midframe",
+                   test_disconnect_midframe);
+    qtest_add_func("/devkit-mpc5744p-sil/backpressure-events",
+                   test_backpressure_events);
+    qtest_add_func("/devkit-mpc5744p-sil/backpressure-batch",
+                   test_backpressure_batch);
+    qtest_add_func("/devkit-mpc5744p-sil/order-cancel", test_order_cancel);
+    qtest_add_func("/devkit-mpc5744p-sil/determinism", test_determinism);
+    qtest_add_func("/devkit-mpc5744p-sil/migration-blocker",
+                   test_migration_blocker);
+    qtest_add_func("/devkit-mpc5744p-sil/migration-roundtrip",
+                   test_migration_roundtrip);
     return g_test_run();
 }

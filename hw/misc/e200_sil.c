@@ -18,9 +18,9 @@
  * short: one message per frame, JSON Lines by default (the codec is
  * behind E200SILCodec), each with "v", "type", "seq" and, from QEMU, the
  * virtual time "t" in nanoseconds of QEMU_CLOCK_VIRTUAL. The harness
- * sends HELLO, RESET, DRIVE, SAMPLE, FAULT, CONTINUE; QEMU answers with
- * READY, RESET_DONE, SAMPLE_RESULT, ACK or ERROR and reports OBSERVE,
- * EDGE_BATCH, SYNC and DIAG.
+ * sends HELLO, RESET, DRIVE, SAMPLE, FAULT, WAVE, CANCEL, CONTINUE; QEMU
+ * answers with READY, RESET_DONE, SAMPLE_RESULT, ACK or ERROR and
+ * reports OBSERVE, EDGE_BATCH, SYNC and DIAG.
  *
  * In lockstep mode the machine stops at each boundary, reports what
  * changed and a SYNC, and runs to the next boundary only when the harness
@@ -29,7 +29,9 @@
  * the right netlist hash and its first CONTINUE, and it stops when the
  * harness goes away: no run goes on with values nobody put on the pins.
  *
- * The state of the bridge is not migrated.
+ * A connected harness blocks migration and snapshots: its session is a
+ * live connection. Without one, the little the bridge keeps across
+ * sessions is in its VMState (see sil_vmstate).
  *
  * Copyright (c) 2026 the e200 fork authors.
  *
@@ -37,10 +39,12 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/error-report.h"
 #include "qemu/module.h"
 #include "qemu/uuid.h"
 #include "qapi/error.h"
 #include <math.h>
+#include "qobject/qbool.h"
 #include "qobject/qdict.h"
 #include "qobject/qjson.h"
 #include "qobject/qlist.h"
@@ -54,6 +58,7 @@
 #include "hw/core/qdev-properties-system.h"
 #include "hw/gpio/mpc57xx_siul2.h"
 #include "hw/misc/e200_sil.h"
+#include "migration/blocker.h"
 #include "migration/vmstate.h"
 #include "system/cpus.h"
 #include "system/runstate.h"
@@ -90,7 +95,22 @@ struct E200SILDeferred {
 
 static const char * const sil_features[] = {
     "drive", "sample", "fault", "reset", "lockstep", "free", "edge_batch",
-    "diag", "wave", "on_disconnect", "pads",
+    "diag", "wave", "on_disconnect", "pads", "cancel", "batch_split",
+    "reset_generation", "vmstate",
+};
+
+static const char * const sil_defer_names[] = {
+    [DEFER_DRIVE] = "DRIVE",
+    [DEFER_FAULT] = "FAULT",
+    [DEFER_SAMPLE] = "SAMPLE",
+};
+
+static const char * const sil_wave_names[] = {
+    [E200_SIL_WAVE_SQUARE] = "square",
+    [E200_SIL_WAVE_SINE] = "sine",
+    [E200_SIL_WAVE_TRIANGLE] = "triangle",
+    [E200_SIL_WAVE_SAWTOOTH] = "sawtooth",
+    [E200_SIL_WAVE_RAMP] = "ramp",
 };
 
 static void sil_frame(E200SILState *s, QDict *req, const char *error);
@@ -118,6 +138,9 @@ static void json_lines_receive(E200SILState *s, const uint8_t *buf, int size,
         }
         if (s->overflow) {
             frame(s, NULL, "line_too_long");
+        } else if (!g_utf8_validate(s->line->str, s->line->len, NULL)) {
+            /* Not UTF-8, or a NUL that would cut the frame short */
+            frame(s, NULL, "bad_utf8");
         } else if (s->line->str[strspn(s->line->str, " \t\r")]) {
             QObject *obj = qobject_from_json(s->line->str, NULL);
             QDict *msg = qobject_to(QDict, obj);
@@ -211,13 +234,53 @@ static bool sil_get_int(const QDict *req, const char *key, int64_t *val)
     return num && qnum_get_try_int(num, val);
 }
 
+/*
+ * The string @key of @req, NULL when it is left out. Returns false after
+ * the error when it is there but not a string: a field of the wrong type
+ * is refused, never taken for its default.
+ */
+static bool sil_opt_str(E200SILState *s, const QDict *req, int64_t seq,
+                        const char *key, const char **val)
+{
+    QObject *obj = qdict_get(req, key);
+
+    *val = NULL;
+    if (!obj) {
+        return true;
+    }
+    if (qobject_type(obj) != QTYPE_QSTRING) {
+        sil_error(s, seq, "bad_request", "%s is not a string", key);
+        return false;
+    }
+    *val = qstring_get_str(qobject_to(QString, obj));
+    return true;
+}
+
+static bool sil_opt_bool(E200SILState *s, const QDict *req, int64_t seq,
+                         const char *key, bool *val)
+{
+    QObject *obj = qdict_get(req, key);
+
+    if (!obj) {
+        return true;
+    }
+    if (qobject_type(obj) != QTYPE_QBOOL) {
+        sil_error(s, seq, "bad_request", "%s is not true or false", key);
+        return false;
+    }
+    *val = qbool_get_bool(qobject_to(QBool, obj));
+    return true;
+}
+
 static QList *sil_str_list(const char * const *str, size_t n)
 {
     QList *list = qlist_new();
     size_t i;
 
     for (i = 0; i < n; i++) {
-        qlist_append_str(list, str[i]);
+        if (str[i]) {
+            qlist_append_str(list, str[i]);
+        }
     }
     return list;
 }
@@ -354,11 +417,68 @@ static void sil_put_net(E200SILState *s, QDict *msg, int net)
     }
 }
 
+/*
+ * Send the edges batched so far as one EDGE_BATCH. @more says that the
+ * quantum has more of them to come before its SYNC.
+ */
+static void sil_flush_batch(E200SILState *s, bool more)
+{
+    QList *edges = qlist_new();
+    QDict *msg;
+    int i;
+
+    msg = sil_msg(s, "EDGE_BATCH");
+    for (i = 0; i < s->batched->len; i++) {
+        qlist_append(edges, g_array_index(s->batched, QDict *, i));
+    }
+    g_array_set_size(s->batched, 0);
+    s->batched_bytes = 0;
+    qdict_put(msg, "edges", edges);
+    qdict_put_bool(msg, "more", more);
+    sil_send(s, msg);
+}
+
+/* Edges of a quantum the harness will not see: it has gone */
+static void sil_drop_batch(E200SILState *s)
+{
+    int i;
+
+    for (i = 0; i < s->batched->len; i++) {
+        qobject_unref(g_array_index(s->batched, QDict *, i));
+    }
+    g_array_set_size(s->batched, 0);
+    s->batched_bytes = 0;
+    s->events = 0;
+}
+
 static void sil_emit(E200SILState *s, QDict *msg)
 {
     s->events++;
     if (s->batch) {
+        g_autoptr(GString) out = g_string_new(NULL);
+
+        /*
+         * A batch that would grow past the longest frame goes out now,
+         * marked "more", and a new one starts: memory stays bounded, no
+         * frame is too long for the harness, and no edge is dropped or
+         * reordered.
+         */
+        s->codec->encode(msg, out);
+        /* In the list, ", " between edges takes the place of the "\n" */
+        if (s->batched->len && s->batched_bytes + out->len + 1 +
+            E200_SIL_BATCH_OVERHEAD > E200_SIL_MAX_LINE) {
+            /*
+             * The batch goes out before this edge, so it takes the edge's
+             * seq, the last one given, and the edge the next: seq grows
+             * in the order the harness gets the messages.
+             */
+            g_assert(qdict_get_int(msg, "seq") == s->out_seq - 1);
+            s->out_seq--;
+            sil_flush_batch(s, true);
+            qdict_put_int(msg, "seq", s->out_seq++);
+        }
         g_array_append_val(s->batched, msg);
+        s->batched_bytes += out->len + 1;
     } else {
         sil_send(s, msg);
     }
@@ -439,47 +559,129 @@ void e200_sil_attach_siul2(E200SILState *s, MPC57xxSIUL2State *siul2)
     mpc57xx_siul2_set_undefined_read(siul2, sil_undefined_read, s);
 }
 
-static void sil_deferred_rearm(E200SILState *s)
-{
-    E200SILDeferred *d = QTAILQ_FIRST(&s->deferred);
-
-    if (d) {
-        timer_mod_ns(&s->deferred_timer, d->t);
-    } else {
-        timer_del(&s->deferred_timer);
-    }
-}
-
 static void sil_do_drive(E200SILState *s, const QDict *req, int64_t seq,
                          bool reply);
 static void sil_do_fault(E200SILState *s, const QDict *req, int64_t seq,
                          bool reply);
 static void sil_do_sample(E200SILState *s, const QDict *req, int64_t seq);
+static int64_t sil_wave_due(const E200SILWave *w);
+static void sil_wave_step(E200SILState *s, E200SILWave *w, int64_t t);
 
-static void sil_deferred_timer(void *opaque)
+/* The wave that is due first, ties broken by seq, or NULL */
+static E200SILWave *sil_next_wave(E200SILState *s, int64_t *due)
+{
+    E200SILWave *next = NULL;
+    int i;
+
+    for (i = 0; i < s->board->desc->num_nets; i++) {
+        E200SILWave *w = &s->waves[i];
+        int64_t t = sil_wave_due(w);
+
+        if (t < 0) {
+            continue;
+        }
+        if (!next || t < *due || (t == *due && w->seq < next->seq)) {
+            next = w;
+            *due = t;
+        }
+    }
+    return next;
+}
+
+static bool sil_waves_active(E200SILState *s)
+{
+    int64_t due;
+
+    return sil_next_wave(s, &due) != NULL;
+}
+
+static void sil_plant_rearm(E200SILState *s)
+{
+    E200SILDeferred *d = QTAILQ_FIRST(&s->deferred);
+    int64_t next = -1, due;
+
+    if (d) {
+        next = d->t;
+    }
+    if (sil_next_wave(s, &due) && (next < 0 || due < next)) {
+        next = due;
+    }
+    if (next >= 0) {
+        timer_mod_ns(&s->plant_timer, next);
+    } else {
+        timer_del(&s->plant_timer);
+    }
+}
+
+static void sil_run_deferred(E200SILState *s, E200SILDeferred *d)
+{
+    switch (d->kind) {
+    case DEFER_DRIVE:
+        sil_do_drive(s, d->req, d->seq, false);
+        break;
+    case DEFER_FAULT:
+        sil_do_fault(s, d->req, d->seq, false);
+        break;
+    case DEFER_SAMPLE:
+        sil_do_sample(s, d->req, d->seq);
+        break;
+    }
+}
+
+/*
+ * Everything that is due by now, deferred requests and wave steps alike,
+ * in the order of its time and then of the seq of its request. This
+ * order is the same in every run, whatever order the timers of QEMU
+ * would fire in.
+ */
+static void sil_plant_timer(void *opaque)
 {
     E200SILState *s = opaque;
     int64_t now = sil_now();
-    E200SILDeferred *d;
 
-    while ((d = QTAILQ_FIRST(&s->deferred)) && d->t <= now) {
-        QTAILQ_REMOVE(&s->deferred, d, next);
-        s->num_deferred--;
-        switch (d->kind) {
-        case DEFER_DRIVE:
-            sil_do_drive(s, d->req, d->seq, false);
-            break;
-        case DEFER_FAULT:
-            sil_do_fault(s, d->req, d->seq, false);
-            break;
-        case DEFER_SAMPLE:
-            sil_do_sample(s, d->req, d->seq);
+    for (;;) {
+        E200SILDeferred *d = QTAILQ_FIRST(&s->deferred);
+        int64_t due = 0;
+        E200SILWave *w = sil_next_wave(s, &due);
+
+        if (d && d->t > now) {
+            d = NULL;
+        }
+        if (w && due > now) {
+            w = NULL;
+        }
+        if (d && w) {
+            if (d->t < due || (d->t == due && d->seq < w->seq)) {
+                w = NULL;
+            } else {
+                d = NULL;
+            }
+        }
+        if (w) {
+            sil_wave_step(s, w, due);
+        } else if (d) {
+            QTAILQ_REMOVE(&s->deferred, d, next);
+            s->num_deferred--;
+            sil_run_deferred(s, d);
+            qobject_unref(d->req);
+            g_free(d);
+        } else {
             break;
         }
-        qobject_unref(d->req);
-        g_free(d);
     }
-    sil_deferred_rearm(s);
+    sil_plant_rearm(s);
+}
+
+static void sil_drop_deferred(E200SILState *s)
+{
+    E200SILDeferred *q, *next;
+
+    QTAILQ_FOREACH_SAFE(q, &s->deferred, next, next) {
+        QTAILQ_REMOVE(&s->deferred, q, next);
+        qobject_unref(q->req);
+        g_free(q);
+    }
+    s->num_deferred = 0;
 }
 
 /* Requests for the same time take effect in the order of their seq */
@@ -509,7 +711,7 @@ static bool sil_defer(E200SILState *s, const QDict *req, int64_t seq,
         QTAILQ_INSERT_TAIL(&s->deferred, d, next);
     }
     s->num_deferred++;
-    sil_deferred_rearm(s);
+    sil_plant_rearm(s);
     return true;
 }
 
@@ -562,11 +764,12 @@ static bool sil_find(E200SILState *s, const QDict *req, int64_t seq,
 static bool sil_parse_drive(E200SILState *s, const QDict *req, int64_t seq,
                             Signal *sig, E200BoardDrive *drv)
 {
-    const char *mode = qdict_get_try_str(req, "mode");
     QObject *value = qdict_get(req, "value");
+    const char *mode;
     int64_t v;
 
-    if (!sil_find(s, req, seq, sig)) {
+    if (!sil_find(s, req, seq, sig) ||
+        !sil_opt_str(s, req, seq, "mode", &mode)) {
         return false;
     }
     if (sig->kind == SIG_PAD || sig->kind == SIG_LED) {
@@ -612,7 +815,7 @@ static bool sil_parse_drive(E200SILState *s, const QDict *req, int64_t seq,
         if (sil_get_int(req, "uv", &uv)) {
             /* microvolts as given */
         } else if (sil_get_int(req, "mv", &mv)) {
-            uv = mv * 1000;
+            uv = mv > sil_io_uv(s) || mv < 0 ? -1 : mv * 1000;
         } else {
             sil_error(s, seq, "bad_value", "an analog drive takes mv or uv");
             return false;
@@ -678,41 +881,68 @@ static void sil_do_drive(E200SILState *s, const QDict *req, int64_t seq,
     }
 }
 
-static void sil_do_fault(E200SILState *s, const QDict *req, int64_t seq,
-                         bool reply)
+/* Checks a FAULT and works out what it does */
+static bool sil_parse_fault(E200SILState *s, const QDict *req, int64_t seq,
+                            Signal *sig, E200BoardFault *f, bool *oor,
+                            int64_t *mv)
 {
-    const char *name = qdict_get_try_str(req, "fault");
-    E200BoardFault f;
-    Signal sig;
+    const char *name;
 
-    if (!sil_find(s, req, seq, &sig)) {
-        return;
+    *oor = false;
+    if (!sil_find(s, req, seq, sig) ||
+        !sil_opt_str(s, req, seq, "fault", &name)) {
+        return false;
     }
-    if (sig.kind == SIG_LED || sig.kind == SIG_BUTTON || sig.kind == SIG_POT) {
+    if (sig->kind == SIG_LED || sig->kind == SIG_BUTTON ||
+        sig->kind == SIG_POT) {
         sil_error(s, seq, "bad_request", "faults go on nets, connector pins "
                   "and pads");
-        return;
+        return false;
     }
     if (name && !strcmp(name, "analog_out_of_range")) {
-        E200BoardDrive drv = { .kind = E200_BOARD_DRIVE_ANALOG };
-        int64_t mv;
-
-        if (!sil_get_int(req, "mv", &mv)) {
-            sil_error(s, seq, "bad_value", "analog_out_of_range takes mv");
-            return;
+        /* Any voltage a harness can mean, so that mv * 1000 fits */
+        if (!sil_get_int(req, "mv", mv) || *mv > 1000000000 ||
+            *mv < -1000000000) {
+            sil_error(s, seq, "bad_value", "analog_out_of_range takes mv, "
+                      "within +/- 1000000000");
+            return false;
         }
-        drv.uv = mv * 1000;
-        e200_board_drive(s->board, sig.net, &drv);
-    } else if (!name || !e200_board_parse_fault(name, &f)) {
+        *oor = true;
+        return true;
+    }
+    if (!name || !e200_board_parse_fault(name, f)) {
         sil_error(s, seq, "bad_value", "fault is none, stuck_low, "
                   "stuck_high, short_gnd, short_supply, open, contention or "
                   "analog_out_of_range");
-        return;
-    } else if (f == E200_BOARD_FAULT_OPEN &&
-               s->board->desc->nets[sig.net].pad < 0) {
+        return false;
+    }
+    if (*f == E200_BOARD_FAULT_OPEN &&
+        s->board->desc->nets[sig->net].pad < 0) {
         sil_error(s, seq, "bad_request", "open cuts a pad from its net; "
                   "this net has no pad");
+        return false;
+    }
+    return true;
+}
+
+static void sil_do_fault(E200SILState *s, const QDict *req, int64_t seq,
+                         bool reply)
+{
+    E200BoardFault f = E200_BOARD_FAULT_NONE;
+    bool oor;
+    int64_t mv = 0;
+    Signal sig;
+
+    if (!sil_parse_fault(s, req, seq, &sig, &f, &oor, &mv)) {
         return;
+    }
+    if (oor) {
+        E200BoardDrive drv = {
+            .kind = E200_BOARD_DRIVE_ANALOG,
+            .uv = mv * 1000,
+        };
+
+        e200_board_drive(s->board, sig.net, &drv);
     } else {
         e200_board_set_fault(s->board, sig.net, f);
     }
@@ -770,8 +1000,10 @@ static void sil_op_timed(E200SILState *s, const QDict *req, int64_t seq,
                          DeferKind kind)
 {
     E200BoardDrive drv;
+    E200BoardFault f;
+    bool oor;
+    int64_t t, mv;
     Signal sig;
-    int64_t t;
 
     if (!sil_when(s, req, seq, &t)) {
         return;
@@ -794,7 +1026,11 @@ static void sil_op_timed(E200SILState *s, const QDict *req, int64_t seq,
     if (kind == DEFER_DRIVE && !sil_parse_drive(s, req, seq, &sig, &drv)) {
         return;
     }
-    if (kind != DEFER_DRIVE && !sil_find(s, req, seq, &sig)) {
+    if (kind == DEFER_FAULT &&
+        !sil_parse_fault(s, req, seq, &sig, &f, &oor, &mv)) {
+        return;
+    }
+    if (kind == DEFER_SAMPLE && !sil_find(s, req, seq, &sig)) {
         return;
     }
     if (sil_defer(s, req, seq, t, kind) && kind != DEFER_SAMPLE) {
@@ -803,6 +1039,103 @@ static void sil_op_timed(E200SILState *s, const QDict *req, int64_t seq,
         qdict_put_bool(msg, "scheduled", true);
         sil_send(s, msg);
     }
+}
+
+/*
+ * How closely the model follows a net, as the model knows it (the
+ * fidelity classes of docs/system/ppc/e200-sil.rst):
+ *   rail    a supply or ground; its level comes from the machine
+ *   route   a bus line to a transceiver or the OpenSDA bridge: its route,
+ *           supply and idle level only, the traffic goes to a host
+ *           interface of its own
+ *   analog  digital levels as "edge", and an ideal converter reads its
+ *           voltage
+ *   edge    digital levels resolved at the virtual time of each change,
+ *           ideal drivers (no rise time, no impedance)
+ */
+static const char *sil_net_fidelity(E200SILState *s, int net)
+{
+    const E200BoardDesc *d = s->board->desc;
+    int i;
+
+    if (d->nets[net].mv >= 0) {
+        return "rail";
+    }
+    for (i = 0; i < d->num_xcvrs; i++) {
+        if (d->xcvrs[i].net == net) {
+            return "route";
+        }
+    }
+    for (i = 0; i < d->num_uarts; i++) {
+        if (d->uarts[i].net == net) {
+            return "route";
+        }
+    }
+    for (i = 0; i < s->board->analog_sinks->len; i++) {
+        if (g_array_index(s->board->analog_sinks, E200BoardAnalogSink,
+                          i).net == net) {
+            return "analog";
+        }
+    }
+    return "edge";
+}
+
+static const char *sil_conn_fidelity(E200SILState *s, int conn)
+{
+    const E200BoardConn *c = &s->board->desc->conns[conn];
+
+    switch (c->role) {
+    case E200_BOARD_CONN_SIGNAL:
+        return c->net >= 0 ? sil_net_fidelity(s, c->net) : "none";
+    case E200_BOARD_CONN_POWER:
+    case E200_BOARD_CONN_GND:
+        return "rail";
+    case E200_BOARD_CONN_BUS:
+        return "route";
+    default:
+        return "none";
+    }
+}
+
+/* The bus lines of the board: transceivers and UART bridges */
+static QList *sil_buses(E200SILState *s)
+{
+    const E200BoardDesc *d = s->board->desc;
+    static const char * const kinds[] = {
+        [E200_BOARD_BUS_CAN] = "can",
+        [E200_BOARD_BUS_LIN] = "lin",
+        [E200_BOARD_BUS_FLEXRAY] = "flexray",
+    };
+    QList *buses = qlist_new();
+    int i;
+
+    for (i = 0; i < d->num_xcvrs; i++) {
+        const E200BoardXcvr *x = &d->xcvrs[i];
+        QDict *b = qdict_new();
+
+        qdict_put_str(b, "part", x->name);
+        qdict_put_str(b, "kind", kinds[x->bus]);
+        qdict_put_str(b, "net", d->nets[x->net].name);
+        qdict_put_str(b, "pin", x->pin);
+        if (x->chip) {
+            qdict_put_str(b, "chip", x->chip);
+        }
+        if (x->needs >= 0) {
+            qdict_put_str(b, "supply", d->nets[x->needs].name);
+        }
+        qlist_append(buses, b);
+    }
+    for (i = 0; i < d->num_uarts; i++) {
+        QDict *b = qdict_new();
+
+        qdict_put_str(b, "part", d->uarts[i].name);
+        qdict_put_str(b, "kind", "uart");
+        qdict_put_str(b, "net", d->nets[d->uarts[i].net].name);
+        qdict_put_str(b, "direction", d->uarts[i].to_host ? "to_host" :
+                      "to_mcu");
+        qlist_append(buses, b);
+    }
+    return buses;
 }
 
 static void sil_put_signals(E200SILState *s, QDict *msg)
@@ -828,6 +1161,7 @@ static void sil_put_signals(E200SILState *s, QDict *msg)
         if (d->conns[i].net >= 0) {
             qdict_put_str(c, "net", d->nets[d->conns[i].net].name);
         }
+        qdict_put_str(c, "fidelity", sil_conn_fidelity(s, i));
         qlist_append(conns, c);
     }
     for (i = 0; i < d->num_nets; i++) {
@@ -846,6 +1180,7 @@ static void sil_put_signals(E200SILState *s, QDict *msg)
             if (ball) {
                 qdict_put_str(p, "ball", ball);
             }
+            qdict_put_str(p, "fidelity", sil_net_fidelity(s, i));
             qlist_append(pads, p);
         }
     }
@@ -878,6 +1213,7 @@ static void sil_put_signals(E200SILState *s, QDict *msg)
     qdict_put(msg, "nets", nets);
     qdict_put(msg, "parts", parts);
     qdict_put(msg, "pads", pads);
+    qdict_put(msg, "buses", sil_buses(s));
 }
 
 static void sil_send_sync(E200SILState *s, const char *stopped)
@@ -885,16 +1221,7 @@ static void sil_send_sync(E200SILState *s, const char *stopped)
     QDict *msg;
 
     if (s->batch && s->batched->len) {
-        QList *edges = qlist_new();
-        int i;
-
-        msg = sil_msg(s, "EDGE_BATCH");
-        for (i = 0; i < s->batched->len; i++) {
-            qlist_append(edges, g_array_index(s->batched, QDict *, i));
-        }
-        g_array_set_size(s->batched, 0);
-        qdict_put(msg, "edges", edges);
-        sil_send(s, msg);
+        sil_flush_batch(s, false);
     }
     msg = sil_msg(s, "SYNC");
     s->sync_seq = qdict_get_int(msg, "seq");
@@ -932,24 +1259,23 @@ static void sil_stop_waves(E200SILState *s)
     for (i = 0; i < d->num_nets; i++) {
         s->waves[i].active = false;
     }
-    timer_del(&s->wave_timer);
+}
+
+/* What the harness scheduled and has not happened yet is forgotten */
+static void sil_drop_schedule(E200SILState *s)
+{
+    sil_drop_deferred(s);
+    sil_stop_waves(s);
+    timer_del(&s->plant_timer);
 }
 
 static void sil_release_plant(E200SILState *s)
 {
     const E200BoardDesc *d = s->board->desc;
     E200BoardDrive none = { .kind = E200_BOARD_DRIVE_NONE };
-    E200SILDeferred *q, *next;
     int i;
 
-    QTAILQ_FOREACH_SAFE(q, &s->deferred, next, next) {
-        QTAILQ_REMOVE(&s->deferred, q, next);
-        qobject_unref(q->req);
-        g_free(q);
-    }
-    s->num_deferred = 0;
-    timer_del(&s->deferred_timer);
-    sil_stop_waves(s);
+    sil_drop_schedule(s);
     for (i = 0; i < d->num_nets; i++) {
         if (s->board->ext[i].kind != E200_BOARD_DRIVE_NONE) {
             e200_board_drive(s->board, i, &none);
@@ -960,12 +1286,93 @@ static void sil_release_plant(E200SILState *s)
     }
 }
 
+/* The CPU model of each core, from its QOM type */
+static QList *sil_cores(void)
+{
+    /* The suffix of the ppc CPU types (target/ppc/cpu-qom.h) */
+    static const char suffix[] = "-powerpc-cpu";
+    QList *cores = qlist_new();
+    CPUState *cpu;
+
+    CPU_FOREACH(cpu) {
+        const char *type = object_get_typename(OBJECT(cpu));
+        QDict *c = qdict_new();
+
+        qdict_put_int(c, "index", cpu->cpu_index);
+        if (g_str_has_suffix(type, suffix)) {
+            g_autofree char *model = g_strndup(type, strlen(type) -
+                                               strlen(suffix));
+
+            qdict_put_str(c, "model", model);
+        } else {
+            qdict_put_str(c, "model", type);
+        }
+        qdict_put_str(c, "type", type);
+        qlist_append(cores, c);
+    }
+    return cores;
+}
+
+/*
+ * Why the machine cannot be migrated or saved now, as far as the harness
+ * interface and the board nets go
+ */
+static QDict *sil_migration(E200SILState *s)
+{
+    const VMStateDescription *board = DEVICE_GET_CLASS(s->board)->vmsd;
+    QList *reasons = qlist_new();
+    QDict *m = qdict_new();
+
+    if (s->migration_blocker) {
+        qlist_append_str(reasons, error_get_pretty(s->migration_blocker));
+    }
+    if (!board || board->unmigratable) {
+        qlist_append_str(reasons, "the board nets (" TYPE_E200_BOARD ") "
+                         "have no migratable state");
+    }
+    qdict_put_bool(m, "while_attached", false);
+    qdict_put_bool(m, "when_detached", board && !board->unmigratable);
+    qdict_put(m, "reasons", reasons);
+    return m;
+}
+
+/* What the model knows and can do, beyond the signals */
+static void sil_put_caps(E200SILState *s, QDict *msg)
+{
+    QList *faults = qlist_new();
+    QDict *q = qdict_new(), *r = qdict_new();
+    E200BoardFault f;
+
+    qdict_put_int(msg, "version", E200_SIL_VERSION);
+    qdict_put(msg, "cores", sil_cores());
+
+    for (f = E200_BOARD_FAULT_NONE; f <= E200_BOARD_FAULT_CONTENTION; f++) {
+        qlist_append_str(faults, e200_board_fault_name(f));
+    }
+    qlist_append_str(faults, "analog_out_of_range");
+    qdict_put(msg, "faults", faults);
+    qdict_put(msg, "waves", sil_str_list(sil_wave_names,
+                                         ARRAY_SIZE(sil_wave_names)));
+
+    qdict_put_int(q, "line", E200_SIL_MAX_LINE);
+    qdict_put_int(q, "deferred", E200_SIL_MAX_DEFERRED);
+    qdict_put_int(q, "deferred_used", s->num_deferred);
+    /* One wave per net; a new WAVE on a net replaces the one it has */
+    qdict_put_int(q, "waves", s->board->desc->num_nets);
+    qdict_put_int(q, "edge_batch_bytes", E200_SIL_MAX_LINE);
+    qdict_put(msg, "queues", q);
+
+    qdict_put_int(r, "generation", s->reset_generation);
+    qdict_put_str(r, "on_harness_reset", "release");
+    qdict_put_str(r, "on_machine_reset", "keep");
+    qdict_put(msg, "reset", r);
+    qdict_put(msg, "migration", sil_migration(s));
+}
+
 static void sil_op_hello(E200SILState *s, const QDict *req, int64_t seq)
 {
     const E200BoardDesc *d = s->board->desc;
-    const char *mode = qdict_get_try_str(req, "mode");
-    const char *observe = qdict_get_try_str(req, "observe");
-    const char *str;
+    const char *mode, *observe, *str, *disc;
     int64_t quantum = 1000000, ver;
     QDict *msg, *tb;
     QList *unsupported;
@@ -979,29 +1386,42 @@ static void sil_op_hello(E200SILState *s, const QDict *req, int64_t seq)
                   "version %d", E200_SIL_VERSION);
         return;
     }
-    str = qdict_get_try_str(req, "board");
+    if (!sil_opt_str(s, req, seq, "board", &str)) {
+        return;
+    }
     if (str && strcmp(str, d->board)) {
         sil_error(s, seq, "board_mismatch", "this is %s, not %s", d->board,
                   str);
         return;
     }
-    str = qdict_get_try_str(req, "rev");
+    if (!sil_opt_str(s, req, seq, "rev", &str)) {
+        return;
+    }
     if (str && strcmp(str, d->rev)) {
         sil_error(s, seq, "board_mismatch", "this is Rev. %s, not %s",
                   d->rev, str);
         return;
     }
-    str = qdict_get_try_str(req, "soc");
+    if (!sil_opt_str(s, req, seq, "soc", &str)) {
+        return;
+    }
     if (str && strcmp(str, s->soc)) {
         sil_error(s, seq, "board_mismatch", "this is %s, not %s", s->soc,
                   str);
         return;
     }
-    str = qdict_get_try_str(req, "map_hash");
+    if (!sil_opt_str(s, req, seq, "map_hash", &str)) {
+        return;
+    }
     if (str ? strcmp(str, s->map_hash) : s->strict) {
         sil_error(s, seq, "map_mismatch", "the netlist of this board has "
                   "hash %s%s", s->map_hash, str ? "" :
                   "; strict mode needs map_hash");
+        return;
+    }
+    if (!sil_opt_str(s, req, seq, "mode", &mode) ||
+        !sil_opt_str(s, req, seq, "observe", &observe) ||
+        !sil_opt_str(s, req, seq, "on_disconnect", &disc)) {
         return;
     }
     if (!mode) {
@@ -1029,20 +1449,13 @@ static void sil_op_hello(E200SILState *s, const QDict *req, int64_t seq)
                   "so batch needs lockstep");
         return;
     }
-    str = qdict_get_try_str(req, "on_disconnect");
-    if (str) {
-        if (!strcmp(str, "release")) {
-            s->on_disconnect = E200_SIL_DISCONNECT_RELEASE;
-        } else if (!strcmp(str, "hold")) {
-            s->on_disconnect = E200_SIL_DISCONNECT_HOLD;
-        } else {
-            sil_error(s, seq, "bad_request",
-                      "on_disconnect is release or hold");
-            return;
-        }
-    } else {
-        s->on_disconnect = E200_SIL_DISCONNECT_RELEASE;
+    if (disc && strcmp(disc, "release") && strcmp(disc, "hold")) {
+        sil_error(s, seq, "bad_request", "on_disconnect is release or hold");
+        return;
     }
+
+    s->on_disconnect = disc && !strcmp(disc, "hold") ?
+                       E200_SIL_DISCONNECT_HOLD : E200_SIL_DISCONNECT_RELEASE;
 
     s->mode = strcmp(mode, "lockstep") ? E200_SIL_FREE : E200_SIL_LOCKSTEP;
     s->quantum_ns = quantum;
@@ -1075,6 +1488,10 @@ static void sil_op_hello(E200SILState *s, const QDict *req, int64_t seq)
     if (icount_enabled()) {
         qdict_put_int(tb, "ns_per_insn", icount_to_ns(1));
     }
+    qdict_put_int(tb, "resolution_ns", 1);
+    qdict_put_int(tb, "default_quantum_ns", 1000000);
+    qdict_put_int(tb, "sync_timeout_ms", s->sync_timeout_ms);
+    qdict_put_str(tb, "order", "t,seq");
     qdict_put(msg, "timebase", tb);
     qdict_put_int(msg, "io_mv", s->board->io_mv);
     qdict_put_int(msg, "max_line", E200_SIL_MAX_LINE);
@@ -1092,6 +1509,7 @@ static void sil_op_hello(E200SILState *s, const QDict *req, int64_t seq)
         qlist_append(unsupported, u);
     }
     qdict_put(msg, "unsupported", unsupported);
+    sil_put_caps(s, msg);
     sil_put_signals(s, msg);
     sil_send(s, msg);
 
@@ -1169,143 +1587,64 @@ static void sil_wave_apply(E200SILState *s, E200SILWave *w, int64_t now)
     e200_board_drive(s->board, w->net, &drv);
 }
 
-static void sil_wave_rearm(E200SILState *s)
+/* When @w does something next, or -1 when it has ended */
+static int64_t sil_wave_due(const E200SILWave *w)
 {
-    const E200BoardDesc *d = s->board->desc;
-    int64_t now = sil_now();
-    int64_t next = -1;
-    int i;
+    int64_t base;
 
-    for (i = 0; i < d->num_nets; i++) {
-        E200SILWave *w = &s->waves[i];
-        int64_t t;
-
-        if (!w->active) {
-            continue;
-        }
-        if (now < w->start_ns) {
-            t = w->start_ns;
-        } else if (w->shape == E200_SIL_WAVE_SQUARE) {
-            int64_t in_period = (now - w->start_ns) % w->period_ns;
-
-            if (in_period < 0) {
-                in_period += w->period_ns;
-            }
-            if (w->high_ns == 0 || w->high_ns == w->period_ns) {
-                t = w->start_ns + (w->index + 1) * w->period_ns;
-            } else if (w->level) {
-                t = now + (w->high_ns - in_period);
-            } else {
-                t = now + (w->period_ns - in_period);
-            }
-        } else {
-            t = w->start_ns + (w->index + 1) * w->step_ns;
-        }
-        if (t <= now) {
-            t = now + 1;
-        }
-        if (next < 0 || t < next) {
-            next = t;
-        }
+    if (!w->active) {
+        return -1;
     }
-    if (next >= 0) {
-        timer_mod_ns(&s->wave_timer, next);
-    } else {
-        timer_del(&s->wave_timer);
+    if (!w->started) {
+        return w->start_ns;
+    }
+    if (w->shape != E200_SIL_WAVE_SQUARE) {
+        return w->start_ns + (int64_t)w->index * w->step_ns;
+    }
+    base = w->start_ns + (int64_t)w->index * w->period_ns;
+    if (w->level && w->high_ns < w->period_ns) {
+        return base + w->high_ns;
+    }
+    return base + w->period_ns;
+}
+
+static void sil_wave_end(E200SILState *s, E200SILWave *w)
+{
+    w->active = false;
+    if (w->release) {
+        E200BoardDrive none = { .kind = E200_BOARD_DRIVE_NONE };
+
+        e200_board_drive(s->board, w->net, &none);
     }
 }
 
-static void sil_wave_timer(void *opaque)
+/* The step of @w that is due at @t */
+static void sil_wave_step(E200SILState *s, E200SILWave *w, int64_t t)
 {
-    E200SILState *s = opaque;
-    const E200BoardDesc *d = s->board->desc;
-    int64_t now = sil_now();
-    int i;
+    w->started = true;
+    if (w->shape == E200_SIL_WAVE_SQUARE) {
+        int64_t elapsed = t - w->start_ns;
+        uint64_t periods = elapsed / w->period_ns;
+        int64_t in = elapsed % w->period_ns;
 
-    for (i = 0; i < d->num_nets; i++) {
-        E200SILWave *w = &s->waves[i];
-        int64_t due;
-
-        if (!w->active) {
-            continue;
+        if (periods >= w->count) {
+            sil_wave_end(s, w);
+            return;
         }
-        if (now < w->start_ns) {
-            continue;
-        }
-        if (w->shape == E200_SIL_WAVE_SQUARE) {
-            int64_t elapsed = now - w->start_ns;
-            uint64_t periods = elapsed / w->period_ns;
-            int64_t in = elapsed % w->period_ns;
-            bool high;
-
-            if (periods >= w->count) {
-                w->active = false;
-                if (w->release) {
-                    E200BoardDrive none = { .kind = E200_BOARD_DRIVE_NONE };
-
-                    e200_board_drive(s->board, w->net, &none);
-                }
-                continue;
-            }
-            if (w->high_ns == 0) {
-                high = false;
-            } else if (w->high_ns >= w->period_ns) {
-                high = true;
-            } else {
-                high = in < w->high_ns;
-            }
-            if (!w->started || high != w->level || periods != w->index) {
-                w->level = high;
-                w->index = periods;
-                w->started = true;
-                sil_wave_apply(s, w, now);
-            }
-            continue;
-        }
-
-        if (w->shape == E200_SIL_WAVE_RAMP) {
-            due = w->start_ns + w->index * w->step_ns;
-            if (now < due) {
-                continue;
-            }
-            while (w->active && now >= w->start_ns + w->index * w->step_ns) {
-                if (w->index * w->step_ns > w->duration_ns) {
-                    w->active = false;
-                    if (w->release) {
-                        E200BoardDrive none = { .kind = E200_BOARD_DRIVE_NONE };
-
-                        e200_board_drive(s->board, w->net, &none);
-                    }
-                    break;
-                }
-                sil_wave_apply(s, w, w->start_ns + w->index * w->step_ns);
-                w->index++;
-            }
-            continue;
-        }
-
-        due = w->start_ns + w->index * w->step_ns;
-        if (now < due) {
-            continue;
-        }
-        while (w->active && now >= w->start_ns + w->index * w->step_ns) {
-            uint64_t steps_per = w->period_ns / w->step_ns;
-            uint64_t total = steps_per * w->count;
-
-            if (w->index >= total) {
-                w->active = false;
-                if (w->release) {
-                    E200BoardDrive none = { .kind = E200_BOARD_DRIVE_NONE };
-
-                    e200_board_drive(s->board, w->net, &none);
-                }
-                break;
-            }
-            sil_wave_apply(s, w, w->start_ns + w->index * w->step_ns);
-            w->index++;
-        }
+        w->level = w->high_ns >= w->period_ns ||
+                   (w->high_ns > 0 && in < w->high_ns);
+        w->index = periods;
+        sil_wave_apply(s, w, t);
+        return;
     }
-    sil_wave_rearm(s);
+    if (w->shape == E200_SIL_WAVE_RAMP ?
+        (int64_t)w->index * w->step_ns > w->duration_ns :
+        w->index >= w->period_ns / w->step_ns * w->count) {
+        sil_wave_end(s, w);
+        return;
+    }
+    sil_wave_apply(s, w, w->start_ns + (int64_t)w->index * w->step_ns);
+    w->index++;
 }
 
 static void sil_op_wave(E200SILState *s, const QDict *req, int64_t seq)
@@ -1314,6 +1653,7 @@ static void sil_op_wave(E200SILState *s, const QDict *req, int64_t seq)
     Signal sig;
     E200SILWave wave = { 0 };
     int64_t t, period, high, step, offset, amp, from, to, duration, count;
+    int64_t span;
     bool release = false;
 
     if (!sil_find(s, req, seq, &sig)) {
@@ -1334,15 +1674,16 @@ static void sil_op_wave(E200SILState *s, const QDict *req, int64_t seq)
     if (!sil_when(s, req, seq, &t)) {
         return;
     }
-    shape = qdict_get_try_str(req, "shape");
+    if (!sil_opt_str(s, req, seq, "shape", &shape) ||
+        !sil_opt_bool(s, req, seq, "release", &release)) {
+        return;
+    }
     if (!shape) {
         sil_error(s, seq, "bad_request", "WAVE needs shape");
         return;
     }
-    if (qdict_haskey(req, "release")) {
-        release = qdict_get_bool(req, "release");
-    }
     wave.net = sig.net;
+    wave.seq = seq;
     wave.release = release;
     wave.start_ns = t < 0 ? sil_now() : t;
     wave.active = true;
@@ -1360,7 +1701,7 @@ static void sil_op_wave(E200SILState *s, const QDict *req, int64_t seq)
         wave.period_ns = period;
         wave.high_ns = high;
         wave.count = count;
-        wave.level = high > 0;
+        span = period;
     } else if (!strcmp(shape, "sine") || !strcmp(shape, "triangle")
                || !strcmp(shape, "sawtooth")) {
         if (!sil_get_int(req, "period_ns", &period) || period <= 0
@@ -1386,6 +1727,7 @@ static void sil_op_wave(E200SILState *s, const QDict *req, int64_t seq)
         wave.offset_uv = offset;
         wave.amplitude_uv = amp;
         wave.count = count;
+        span = period;
     } else if (!strcmp(shape, "ramp")) {
         if (!sil_get_int(req, "from_uv", &from)
             || !sil_get_int(req, "to_uv", &to)
@@ -1401,16 +1743,24 @@ static void sil_op_wave(E200SILState *s, const QDict *req, int64_t seq)
         wave.duration_ns = duration;
         wave.step_ns = step;
         wave.count = duration / step + 1;
+        count = 1;
+        span = duration + step;
     } else {
         sil_error(s, seq, "bad_request",
                   "shape is square, sine, triangle, sawtooth or ramp");
         return;
     }
+    /* Every step of the wave has a time that fits in 64 bits */
+    if (span < 0 || span > (INT64_MAX - wave.start_ns) / count) {
+        sil_error(s, seq, "out_of_range", "the wave would end after the "
+                  "last time there is, %" PRId64 " ns", INT64_MAX);
+        return;
+    }
 
+    /* A new wave on the net takes the place of the one it had */
     s->waves[sig.net] = wave;
-    if (t < 0 || t <= sil_now()) {
-        s->waves[sig.net].started = true;
-        sil_wave_apply(s, &s->waves[sig.net], sil_now());
+    if (t < 0) {
+        sil_wave_step(s, &s->waves[sig.net], wave.start_ns);
         sil_send(s, sil_reply(s, "ACK", seq));
     } else {
         QDict *msg = sil_reply(s, "ACK", seq);
@@ -1418,7 +1768,66 @@ static void sil_op_wave(E200SILState *s, const QDict *req, int64_t seq)
         qdict_put_bool(msg, "scheduled", true);
         sil_send(s, msg);
     }
-    sil_wave_rearm(s);
+    sil_plant_rearm(s);
+}
+
+/*
+ * Forget a DRIVE, FAULT or SAMPLE whose time has not come, or stop a WAVE.
+ * A wave that plays ends as if it had run out: the net keeps the level it
+ * has, or is let go when the wave said release.
+ */
+static void sil_op_cancel(E200SILState *s, const QDict *req, int64_t seq)
+{
+    E200SILDeferred *d;
+    int64_t ref;
+    QDict *msg;
+    int i;
+
+    if (qdict_haskey(req, "t")) {
+        sil_error(s, seq, "bad_request", "CANCEL applies at once");
+        return;
+    }
+    if (!sil_get_int(req, "ref", &ref)) {
+        sil_error(s, seq, "bad_request", "CANCEL names the seq of a request "
+                  "in ref");
+        return;
+    }
+    QTAILQ_FOREACH(d, &s->deferred, next) {
+        if (d->seq == ref) {
+            QTAILQ_REMOVE(&s->deferred, d, next);
+            s->num_deferred--;
+            msg = sil_reply(s, "ACK", seq);
+            qdict_put_str(msg, "cancelled", sil_defer_names[d->kind]);
+            qdict_put_int(msg, "at", d->t);
+            qobject_unref(d->req);
+            g_free(d);
+            sil_send(s, msg);
+            sil_plant_rearm(s);
+            return;
+        }
+    }
+    for (i = 0; i < s->board->desc->num_nets; i++) {
+        E200SILWave *w = &s->waves[i];
+
+        if (w->active && w->seq == ref) {
+            bool started = w->started;
+
+            /* A wave that has not started has driven nothing to let go */
+            if (started) {
+                sil_wave_end(s, w);
+            } else {
+                w->active = false;
+            }
+            msg = sil_reply(s, "ACK", seq);
+            qdict_put_str(msg, "cancelled", "WAVE");
+            qdict_put_bool(msg, "started", started);
+            sil_send(s, msg);
+            sil_plant_rearm(s);
+            return;
+        }
+    }
+    sil_error(s, seq, "bad_ref", "nothing scheduled or playing has seq %"
+              PRId64 "; it took effect, ended or was refused", ref);
 }
 
 static void sil_op_reset(E200SILState *s, const QDict *req, int64_t seq)
@@ -1456,7 +1865,8 @@ static void sil_op_continue(E200SILState *s, const QDict *req, int64_t seq)
                   s->sync_seq);
         return;
     }
-    target = now + s->quantum_ns;
+    /* The last time there is stops a run that would go past it */
+    target = s->quantum_ns > INT64_MAX - now ? INT64_MAX : now + s->quantum_ns;
     if (qdict_haskey(req, "until") &&
         (!sil_get_int(req, "until", &target) || target < now)) {
         sil_error(s, seq, "late", "until is not a time from now, %" PRId64,
@@ -1521,9 +1931,14 @@ static void sil_frame(E200SILState *s, QDict *req, const char *error)
     int64_t v, seq;
 
     if (!req) {
-        sil_error(s, -1, error, "%s", !strcmp(error, "line_too_long") ?
-                  "a frame has at most 65536 bytes" :
-                  "the frame is not a JSON object");
+        if (!strcmp(error, "line_too_long")) {
+            sil_error(s, -1, error, "a frame has at most %d bytes",
+                      E200_SIL_MAX_LINE);
+        } else if (!strcmp(error, "bad_utf8")) {
+            sil_error(s, -1, "bad_json", "the frame is not UTF-8 text");
+        } else {
+            sil_error(s, -1, error, "the frame is not a JSON object");
+        }
         return;
     }
     if (!sil_get_int(req, "seq", &seq) || seq < 0) {
@@ -1566,6 +1981,8 @@ static void sil_frame(E200SILState *s, QDict *req, const char *error)
         sil_op_continue(s, req, seq);
     } else if (!strcmp(type, "WAVE")) {
         sil_op_wave(s, req, seq);
+    } else if (!strcmp(type, "CANCEL")) {
+        sil_op_cancel(s, req, seq);
     } else if (!strcmp(type, "PWM_CONFIG") || !strcmp(type, "EDGE_BATCH")) {
         sil_error(s, seq, "unsupported", "%s comes from QEMU; PWM_CONFIG "
                   "needs a timer output model, which this QEMU has not",
@@ -1590,10 +2007,27 @@ static void sil_receive(void *opaque, const uint8_t *buf, int size)
 static void sil_event(void *opaque, QEMUChrEvent event)
 {
     E200SILState *s = opaque;
+    Error *err = NULL;
     QemuUUID uuid;
 
     switch (event) {
     case CHR_EVENT_OPENED:
+        /*
+         * The session is a live connection, with its sequence numbers and
+         * what is scheduled for it: none of that can go to another QEMU.
+         */
+        if (!s->migration_blocker) {
+            error_setg(&s->migration_blocker, TYPE_E200_SIL ": a harness "
+                       "is attached; its session cannot be migrated or "
+                       "saved. Disconnect it first (HELLO on_disconnect "
+                       "hold keeps its drives and faults on the board)");
+            if (migrate_add_blocker(&s->migration_blocker, &err) < 0) {
+                /* A migration is under way: the harness has to wait */
+                warn_report_err(err);
+                qemu_chr_fe_disconnect(&s->chr);
+                return;
+            }
+        }
         qemu_uuid_generate(&uuid);
         g_free(s->session);
         s->session = qemu_uuid_unparse_strdup(&uuid);
@@ -1607,7 +2041,13 @@ static void sil_event(void *opaque, QEMUChrEvent event)
     case CHR_EVENT_CLOSED:
         s->connected = false;
         s->ready = false;
+        s->reset_pending = false;
+        migrate_del_blocker(&s->migration_blocker);
         timer_del(&s->sync_timeout);
+        /* A partial frame and the edges of an unfinished quantum go too */
+        g_string_truncate(s->line, 0);
+        s->overflow = false;
+        sil_drop_batch(s);
         /*
          * Unplugging the harness: by default let go of everything it put
          * on the board. HELLO on_disconnect=hold keeps the drives. A
@@ -1624,16 +2064,7 @@ static void sil_event(void *opaque, QEMUChrEvent event)
         }
         if (s->on_disconnect == E200_SIL_DISCONNECT_HOLD) {
             /* Drop deferred requests and stop waves; keep net drives. */
-            E200SILDeferred *q, *next;
-
-            QTAILQ_FOREACH_SAFE(q, &s->deferred, next, next) {
-                QTAILQ_REMOVE(&s->deferred, q, next);
-                qobject_unref(q->req);
-                g_free(q);
-            }
-            s->num_deferred = 0;
-            timer_del(&s->deferred_timer);
-            sil_stop_waves(s);
+            sil_drop_schedule(s);
         } else {
             sil_release_plant(s);
         }
@@ -1652,12 +2083,19 @@ static void sil_reset_exit(Object *obj, ResetType type)
     QDict *msg;
     int i;
 
+    /*
+     * The plant is outside the board: a reset of the machine leaves what
+     * the harness drives and schedules as it is. Only RESET from the
+     * harness lets go of it, before the reset.
+     */
+    s->reset_generation++;
     if (!s->ready || !s->connected) {
         s->reset_pending = false;
         return;
     }
     msg = sil_reply(s, "RESET_DONE", s->reset_pending ? s->reset_seq : -1);
     qdict_put_str(msg, "cause", s->reset_pending ? "harness" : "machine");
+    qdict_put_int(msg, "generation", s->reset_generation);
     s->reset_pending = false;
     d = s->board->desc;
     sigs = qlist_new();
@@ -1683,13 +2121,12 @@ static void sil_realize(DeviceState *dev, Error **errp)
         error_setg(errp, "e200-sil-bridge needs the board's nets");
         return;
     }
-    s->leds = g_new0(bool, MAX(s->board->desc->num_leds, 1));
+    s->num_leds = s->board->desc->num_leds;
+    s->leds = g_new0(bool, MAX(s->num_leds, 1));
     s->waves = g_new0(E200SILWave, MAX(s->board->desc->num_nets, 1));
     e200_board_add_observer(s->board, sil_board_event, s);
     e200_board_add_observer(s->board, sil_led_event, s);
-    timer_init_ns(&s->deferred_timer, QEMU_CLOCK_VIRTUAL, sil_deferred_timer,
-                  s);
-    timer_init_ns(&s->wave_timer, QEMU_CLOCK_VIRTUAL, sil_wave_timer, s);
+    timer_init_ns(&s->plant_timer, QEMU_CLOCK_VIRTUAL, sil_plant_timer, s);
     timer_init_ns(&s->run_timer, QEMU_CLOCK_VIRTUAL, sil_run_timer, s);
     timer_init_ms(&s->sync_timeout, QEMU_CLOCK_REALTIME, sil_sync_timeout, s);
     s->vmstate = qemu_add_vm_change_state_handler(sil_vm_state, s);
@@ -1716,9 +2153,44 @@ static void sil_init(Object *obj)
     QTAILQ_INIT(&s->deferred);
 }
 
+/*
+ * What the bridge keeps across harness sessions. A connected harness
+ * blocks migration (CHR_EVENT_OPENED), and a disconnect drops what was
+ * scheduled (deferred requests, waves), the lockstep run, the batch and
+ * the partial frame; so the session state is never saved: it belongs to
+ * a connection, and the next HELLO starts a new one. What is left is the
+ * count of boundaries, the count of resets and of refusals, and the LEDs
+ * as they were last reported, so that a harness connecting to the
+ * destination does not see a change that did not happen. The drives,
+ * faults and levels on the nets are the board's (hw/misc/e200_board.c).
+ */
+static bool sil_pre_save(void *opaque, Error **errp)
+{
+    E200SILState *s = opaque;
+
+    if (s->connected || s->running || s->num_deferred ||
+        sil_waves_active(s)) {
+        error_setg(errp, TYPE_E200_SIL ": a harness session is still "
+                   "open or has left something scheduled");
+        return false;
+    }
+    return true;
+}
+
 static const VMStateDescription sil_vmstate = {
     .name = TYPE_E200_SIL,
-    .unmigratable = 1,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .pre_save_errp = sil_pre_save,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT64(boundary_count, E200SILState),
+        VMSTATE_UINT32(reset_generation, E200SILState),
+        VMSTATE_UINT32(rejected, E200SILState),
+        VMSTATE_UINT32_EQUAL(num_leds, E200SILState),
+        VMSTATE_VARRAY_UINT32(leds, E200SILState, num_leds, 0,
+                              vmstate_info_bool, bool),
+        VMSTATE_END_OF_LIST()
+    },
 };
 
 static const Property sil_properties[] = {
