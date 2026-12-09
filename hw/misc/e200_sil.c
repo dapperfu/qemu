@@ -1502,10 +1502,16 @@ static void sil_op_hello(E200SILState *s, const QDict *req, int64_t seq)
     {
         QDict *u = qdict_new();
 
+        /*
+         * FlexPWM drives SIUL2-routed pads (see mpc5744p_flexpwm.c). The
+         * harness has no PWM_CONFIG opcode: lab PWM uses WAVE or expanded
+         * DRIVE; firmware PWM appears as OBSERVE edges on the pad.
+         * Implements: SRS039
+         */
         qdict_put_str(u, "type", "PWM_CONFIG");
-        qdict_put_str(u, "reason", "no timer or PWM output is modelled at "
-                      "the pins yet; use the edge OBSERVE events of a GPIO "
-                      "or a WAVE square from the harness");
+        qdict_put_str(u, "reason", "no harness PWM_CONFIG opcode; firmware "
+                      "FlexPWM is modelled at the pads, and the laboratory "
+                      "uses WAVE or timed DRIVE for stimuli");
         qlist_append(unsupported, u);
     }
     qdict_put(msg, "unsupported", unsupported);
@@ -1984,9 +1990,10 @@ static void sil_frame(E200SILState *s, QDict *req, const char *error)
     } else if (!strcmp(type, "CANCEL")) {
         sil_op_cancel(s, req, seq);
     } else if (!strcmp(type, "PWM_CONFIG") || !strcmp(type, "EDGE_BATCH")) {
-        sil_error(s, seq, "unsupported", "%s comes from QEMU; PWM_CONFIG "
-                  "needs a timer output model, which this QEMU has not",
-                  type);
+        /* Implements: SRS039 — FlexPWM at pads; no harness PWM_CONFIG. */
+        sil_error(s, seq, "unsupported",
+                  "%s is not a harness request; observe FlexPWM pad edges "
+                  "or use WAVE / timed DRIVE for laboratory PWM", type);
     } else {
         sil_error(s, seq, "unknown_type", "no message type \"%s\"", type);
     }
