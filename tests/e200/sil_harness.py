@@ -8,6 +8,9 @@
 # netlist hash, presses the board's buttons, turns its potentiometer,
 # drives a header pin and checks that the firmware answers on the LEDs
 # and on another header pin, at the virtual times the protocol reports.
+# Two answers come from interrupts: SW1's rising edge is a SIUL2
+# external interrupt whose handler toggles an LED, and a PIT channel
+# toggles a header pin at a fixed period (devkit_sil.c).
 # --log writes every message both ways, without the session name, so
 # that two runs can be compared: with -icount they have to be the same to
 # the nanosecond.
@@ -31,12 +34,13 @@ SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..')
 PROFILES = {
     'devkit-mpc5744p': dict(
         nets='plans/devkit-mpc5744p-nets.tsv', red='led:D7-red',
-        green='led:D7-green', sw1='part:SW1', sw2='part:SW2',
-        pot='part:RV1', out='J1-2', inp='J1-4'),
+        green='led:D7-green', blue='led:D7-blue', sw1='part:SW1',
+        sw2='part:SW2', pot='part:RV1', out='J1-2', inp='J1-4',
+        heartbeat='J1-6', heartbeat_ns=250000),
     'devkit-mpc5748g': dict(
         nets='plans/devkit-mpc5748g-nets.tsv', red='led:DS4',
-        green='led:DS5', sw1='part:SW4', sw2='part:SW2', pot=None,
-        out='J3-2', inp='J3-4'),
+        green='led:DS5', blue=None, sw1='part:SW4', sw2='part:SW2',
+        pot=None, out='J3-2', inp='J3-4', heartbeat=None),
 }
 
 
@@ -48,6 +52,34 @@ def check(what, got, want):
 
 def led(h, id_):
     return h.sample(id_)['led']
+
+
+def observed(h, id_, since):
+    """The OBSERVEs of id_ from virtual time since on."""
+    return [e for e in h.events if e['type'] == 'OBSERVE' and
+            e['id'] == id_ and e['t'] >= since]
+
+
+def press_sw1(h, p, presses):
+    """Press and release SW1; the blue LED toggles on the press."""
+    t = h.sync['t']
+    h.drive(p['sw1'], 1)
+    h.step()
+    check('red LED with SW1 pressed', led(h, p['red']), 'on')
+    if p['blue']:
+        want = 'on' if presses % 2 else 'off'
+        check('blue LED after press %d of SW1' % presses, led(h, p['blue']),
+              want)
+        # The interrupt handler, not the main loop, drove it
+        changes = observed(h, p['blue'], t)
+        check('blue LED changes for press %d' % presses,
+              [(e['value'], e['cause']) for e in changes], [(want, 'mcu')])
+    h.drive(p['sw1'], 0)
+    h.step()
+    check('red LED with SW1 released', led(h, p['red']), 'off')
+    if p['blue']:
+        check('blue LED kept on the release (rising edge only)',
+              led(h, p['blue']), want)
 
 
 def run(h, p, log):
@@ -63,12 +95,10 @@ def run(h, p, log):
     check('header output after the startup', h.sample(p['out'])['value'],
           'low')
 
-    h.drive(p['sw1'], 1)
-    h.step()
-    check('red LED with SW1 pressed', led(h, p['red']), 'on')
-    h.drive(p['sw1'], 0)
-    h.step()
-    check('red LED with SW1 released', led(h, p['red']), 'off')
+    if p['blue']:
+        check('blue LED after the startup', led(h, p['blue']), 'off')
+    press_sw1(h, p, 1)
+    press_sw1(h, p, 2)
 
     if p['pot']:
         h.drive(p['pot'], 3200)
@@ -94,6 +124,9 @@ def run(h, p, log):
                e['value'] == 'low']
     check('input change at its time', changes[-1]['t'], t)
 
+    if p['heartbeat']:
+        check_heartbeat(h, p)
+
     # SW2 ends the firmware, and QEMU with it. The test device asks the
     # main loop to shut down and the CPU runs on until that happens, so
     # how this step ends is not the same in every run: it is not logged.
@@ -102,6 +135,26 @@ def run(h, p, log):
     if log:
         log.flush()
     h.send('CONTINUE', ref=h.sync['seq'])
+
+
+def check_heartbeat(h, p):
+    """The PIT toggles the heartbeat pin at its period, in virtual time."""
+    net = 'net:' + h.sample(p['heartbeat'])['net']
+    changes = observed(h, net, 0)
+    # The first change is the firmware turning the output on, low; the
+    # PIT handler's toggles follow, high first
+    while changes and changes[0]['value'] != 'high':
+        changes.pop(0)
+    edges = [e['t'] for e in changes]
+    period = p['heartbeat_ns']
+    want = (h.sync['t'] - edges[0]) // period + 1
+    check('heartbeat toggles', len(edges), want)
+    # Under -icount the timer expires on the nanosecond and the handler
+    # takes the same path each time, so every gap is the period exactly
+    check('heartbeat gaps (ns)',
+          sorted(set(b - a for a, b in zip(edges, edges[1:]))), [period])
+    check('heartbeat driven by the MCU',
+          sorted(set(e['cause'] for e in changes)), ['mcu'])
 
 
 def main():
