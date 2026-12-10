@@ -1,0 +1,35 @@
+{
+  "status": "G0 pin reconciled",
+  "qemu": {
+    "repository": "https://github.com/dapperfu/qemu-powerpc-e200-eabi.git",
+    "branch": "e200-vle-v3",
+    "sha": "feb03b9633de97e16a7fb4902336a0527d69de28",
+    "upstream_master_sha": "fbb87b0d358a3e8ab11d59bcdf80ac34c97f6e3e",
+    "upstream_remote": null,
+    "note": "Local experiment. Not an upstream QEMU submission."
+  },
+  "llvm": {
+    "repository": "https://github.com/dapperfu/llvm-powerpc-e200-eabi.git",
+    "branch": "powerpc-unknown-eabi",
+    "sha": "1973dfbaab790b0476a3e824a75d9956658a4e18",
+    "checkout": "not present on this host; SHA taken from git ls-remote",
+    "e200_references_gitlink": "f560858088f8a0fcb1e56a982829d4242c3d013d"
+  },
+  "e200_references": {
+    "repository": "https://github.com/dapperfu/e200_references.git",
+    "sha": "f560858088f8a0fcb1e56a982829d4242c3d013d",
+    "previous_qemu_sha": "e565035d5bcf22525cd0c758d91af6be15f34cb4",
+    "reconciliation": "QEMU submodule advanced to the LLVM gitlink. e565035d is an ancestor. The only tree difference is deletion of README.md."
+  },
+  "host": {
+    "uname": "Linux 7.0.0-38-generic x86_64",
+    "os": "Linux Mint 22.2",
+    "python": "3.12.3",
+    "gcc": "13.3.0",
+    "meson": "1.13.2.git.kitware.jobserver-pipe-1",
+    "ninja": "not on PATH at manifest time"
+  },
+  "supported_host_platforms": [
+    "Recorded host only. Other platforms are not claimed."
+  ]
+}
