@@ -321,6 +321,27 @@
     POWERPC_DEF_SVR("e6500", "e6500",
                     CPU_POWERPC_e6500,        POWERPC_SVR_E500,      e6500)
 #endif
+    /* e200 cores. PVR fields are emulator discriminators, not silicon PVRs. */
+    POWERPC_DEF("e200z0", CPU_POWERPC_e200z0, e200_vle_int, "e200z0")
+    POWERPC_DEF("e200z0h", CPU_POWERPC_e200z0h, e200_vle_int, "e200z0h")
+    POWERPC_DEF("e200z1", CPU_POWERPC_e200z1, e200_classic, "e200z1")
+    POWERPC_DEF("e200z3", CPU_POWERPC_e200z3, e200_spe, "e200z3")
+    POWERPC_DEF("e200z4d", CPU_POWERPC_e200z4d, e200_spe, "e200z4d")
+    POWERPC_DEF("e200z446n3", CPU_POWERPC_e200z446n3, e200_spe, "e200z446n3")
+    POWERPC_DEF("e200z448n3", CPU_POWERPC_e200z448n3, e200_spe, "e200z448n3")
+    POWERPC_DEF("e200z4251n3", CPU_POWERPC_e200z4251n3, e200_vle_int, "e200z4251n3")
+    POWERPC_DEF("e200z425n3", CPU_POWERPC_e200z425n3, e200_vle_int, "e200z425n3")
+    POWERPC_DEF("e200z425Bn3", CPU_POWERPC_e200z425Bn3, e200_vle_int, "e200z425Bn3")
+    POWERPC_DEF("e200z4256n3", CPU_POWERPC_e200z4256n3, e200_vle_int, "e200z4256n3")
+    POWERPC_DEF("e200z4204n3", CPU_POWERPC_e200z4204n3, e200_vle_int, "e200z4204n3")
+    POWERPC_DEF("e200z4201n3", CPU_POWERPC_e200z4201n3, e200_vle_int, "e200z4201n3")
+    POWERPC_DEF("e200z210n3", CPU_POWERPC_e200z210n3, e200_vle_int, "e200z210n3")
+    POWERPC_DEF("e200z6", CPU_POWERPC_e200z6, e200_spe, "e200z6")
+    POWERPC_DEF("e200z6vle", CPU_POWERPC_e200z6vle, e200_spe, "e200z6vle")
+    POWERPC_DEF("e200z759n3", CPU_POWERPC_e200z759n3, e200_spe, "e200z759n3")
+    POWERPC_DEF("e200z760", CPU_POWERPC_e200z760, e200_spe, "e200z760")
+    POWERPC_DEF("e200z710n3", CPU_POWERPC_e200z710n3, e200_vle_int, "e200z710n3")
+    POWERPC_DEF("e200z7260n3", CPU_POWERPC_e200z7260n3, e200_vle_spe, "e200z7260n3")
     /* PowerPC e500 microcontrollers                                         */
     POWERPC_DEF_SVR("mpc8533_v10", "MPC8533 v1.0",
                     CPU_POWERPC_MPC8533_v10,  POWERPC_SVR_8533_v10,  e500v2)

@@ -11,6 +11,34 @@
 #include "qemu/sockets.h"
 #include <sys/wait.h>
 
+static const char *e200_cpus[] = {
+    "e200z0", "e200z0h", "e200z1", "e200z3", "e200z4d", "e200z446n3",
+    "e200z448n3", "e200z4251n3", "e200z425n3", "e200z425Bn3", "e200z4256n3",
+    "e200z4204n3", "e200z4201n3", "e200z210n3", "e200z6", "e200z6vle",
+    "e200z759n3", "e200z760", "e200z710n3", "e200z7260n3",
+};
+
+static void test_all_cores_listed(void)
+{
+    g_autofree char *bin = g_strdup(qtest_qemu_binary(NULL));
+    g_autofree char *cmd = NULL;
+    g_autofree char *out = NULL;
+    int status = -1;
+    size_t i;
+
+    cmd = g_strdup_printf("%s -cpu help", bin);
+    g_assert_true(g_spawn_command_line_sync(cmd, &out, NULL, &status, NULL));
+    g_assert_true(WIFEXITED(status));
+    g_assert_cmpint(WEXITSTATUS(status), ==, 0);
+    g_assert_nonnull(out);
+    for (i = 0; i < G_N_ELEMENTS(e200_cpus); i++) {
+        g_autofree char *row = g_strdup_printf("  %s ", e200_cpus[i]);
+        g_assert_true(strstr(out, row) != NULL);
+    }
+    g_assert_null(strstr(out, "  e200z4 "));
+    g_assert_null(strstr(out, "  e200z7 "));
+}
+
 static void test_rejects_e200_cpu(void)
 {
     g_autofree char *bin = NULL;
@@ -131,6 +159,7 @@ static void test_socket_protocol(void)
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
+    qtest_add_func("/e200-fixture/all-cores", test_all_cores_listed);
     qtest_add_func("/e200-fixture/reject-cpu", test_rejects_e200_cpu);
     qtest_add_func("/e200-fixture/mmio", test_mmio_level);
     qtest_add_func("/e200-fixture/socket", test_socket_protocol);

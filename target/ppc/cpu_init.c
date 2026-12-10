@@ -3260,6 +3260,63 @@ POWERPC_FAMILY(e6500)(ObjectClass *oc, const void *data)
 
 #endif
 
+/*
+ * e200 programmable cores. Book E integer and, where the scope table
+ * says so, SPE. VLE, EFPU, EFPU2 and LSP decoders are not implemented;
+ * VLE-only cores raise an illegal-instruction exception instead of
+ * running the bits as a classic opcode.
+ * [Req: QEMU-SRS-CPU-003]
+ * [Req: QEMU-SRS-CPU-005]
+ */
+static void init_proc_e200(CPUPPCState *env)
+{
+    init_excp_BookE(env);
+    env->dcache_line_size = 32;
+    env->icache_line_size = 32;
+}
+
+#define E200_MSR_MASK ((1ull << MSR_CE) | (1ull << MSR_EE) | (1ull << MSR_PR) | \
+                       (1ull << MSR_ME) | (1ull << MSR_DE) | (1ull << MSR_IR) | \
+                       (1ull << MSR_DR))
+#define E200_BASE_INSN (PPC_INSNS_BASE | PPC_ISEL | PPC_WRTEE | PPC_BOOKE | \
+                        PPC_CACHE | PPC_CACHE_ICBI | PPC_MFTB)
+#define E200_BOOK_FLAGS (POWERPC_FLAG_CE | POWERPC_FLAG_DE | \
+                         POWERPC_FLAG_BUS_CLK)
+
+#define E200_FAMILY(fam, text, insn, core_flags)                        \
+    POWERPC_FAMILY(fam)(ObjectClass *oc, const void *data)              \
+    {                                                                   \
+        DeviceClass *dc = DEVICE_CLASS(oc);                             \
+        PowerPCCPUClass *pcc = POWERPC_CPU_CLASS(oc);                   \
+        dc->desc = text;                                                \
+        pcc->init_proc = init_proc_e200;                                \
+        pcc->check_pow = check_pow_nocheck;                             \
+        pcc->check_attn = check_attn_none;                              \
+        pcc->insns_flags = insn;                                        \
+        pcc->msr_mask = E200_MSR_MASK;                                  \
+        pcc->mmu_model = POWERPC_MMU_BOOKE;                             \
+        pcc->excp_model = POWERPC_EXCP_BOOKE;                           \
+        pcc->bus_model = PPC_FLAGS_INPUT_BookE;                         \
+        pcc->bfd_mach = bfd_mach_ppc_860;                               \
+        pcc->flags = core_flags;                                        \
+    }
+
+E200_FAMILY(e200_vle_int, "e200 VLE integer core",
+            E200_BASE_INSN, E200_BOOK_FLAGS | POWERPC_FLAG_VLE_ONLY)
+E200_FAMILY(e200_classic, "e200 classic Book E core",
+            E200_BASE_INSN, E200_BOOK_FLAGS)
+E200_FAMILY(e200_spe, "e200 SPE core",
+            E200_BASE_INSN | PPC_SPE | PPC_SPE_SINGLE,
+            E200_BOOK_FLAGS | POWERPC_FLAG_SPE)
+E200_FAMILY(e200_vle_spe, "e200 VLE SPE core",
+            E200_BASE_INSN | PPC_SPE | PPC_SPE_SINGLE,
+            E200_BOOK_FLAGS | POWERPC_FLAG_SPE | POWERPC_FLAG_VLE_ONLY)
+
+#undef E200_FAMILY
+#undef E200_BASE_INSN
+#undef E200_BOOK_FLAGS
+#undef E200_MSR_MASK
+
 /* Non-embedded PowerPC                                                      */
 static void init_proc_603(CPUPPCState *env)
 {

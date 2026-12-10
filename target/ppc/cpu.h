@@ -846,6 +846,11 @@ enum {
     POWERPC_FLAG_BHRB      = 0x01000000,
     /* Use PPE42-specific behavior                                           */
     POWERPC_FLAG_PPE42     = 0x02000000,
+    /*
+     * VLE-only e200 core. Classic 32-bit decode is not a substitute
+     * for the VLE encoding. [Req: QEMU-SRS-CPU-005]
+     */
+    POWERPC_FLAG_VLE_ONLY  = 0x04000000,
 };
 
 /*

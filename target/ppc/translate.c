@@ -5073,6 +5073,16 @@ static void ppc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
               ctx->base.pc_next, ctx->mem_idx, (int)msr_ir);
 
     ctx->cia = pc = ctx->base.pc_next;
+    /*
+     * VLE-only e200 cores must not execute the fetched bits as a
+     * classic opcode. The VLE decoder is not implemented yet.
+     * [Req: QEMU-SRS-CPU-005]
+     */
+    if (env->flags & POWERPC_FLAG_VLE_ONLY) {
+        ctx->base.pc_next = pc + 4;
+        gen_invalid(ctx);
+        return;
+    }
     insn = translator_ldl_end(env, dcbase, pc, mo_endian);
     ctx->base.pc_next = pc += 4;
 
