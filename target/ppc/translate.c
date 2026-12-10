@@ -5074,6 +5074,46 @@ static bool vle_insn_is_32(uint16_t first)
     return nibble == 1 || nibble == 3 || nibble == 5 || nibble == 7;
 }
 
+/*
+ * VLE-only cores always use the variable-length encoding. A classic+VLE
+ * core uses it only when MSR[IR] is set and the Book E TLB entry that
+ * covers the instruction has MAS2[VLE] copied into the TLB attribute.
+ */
+static bool e200_fetch_vle(CPUPPCState *env, target_ulong pc)
+{
+#if !defined(CONFIG_USER_ONLY)
+    int i;
+
+    if (env->flags & POWERPC_FLAG_VLE_ONLY) {
+        return true;
+    }
+    if (!(env->flags & POWERPC_FLAG_VLE) ||
+        !(env->msr & ((target_ulong)1 << MSR_IR)) ||
+        env->tlb_type != TLB_EMB) {
+        return false;
+    }
+    for (i = 0; i < env->nb_tlb; i++) {
+        ppcemb_tlb_t *tlb = &env->tlb.tlbe[i];
+        target_ulong mask;
+
+        if (!(tlb->prot & PAGE_VALID) || tlb->size == 0) {
+            continue;
+        }
+        if (tlb->PID && tlb->PID != env->spr[SPR_BOOKE_PID]) {
+            continue;
+        }
+        mask = ~(tlb->size - 1);
+        if ((pc & mask) == (tlb->EPN & mask) && (tlb->attr & MAS2_VLE)) {
+            return true;
+        }
+    }
+    return false;
+#else
+    (void)pc;
+    return env->flags & POWERPC_FLAG_VLE_ONLY;
+#endif
+}
+
 static void vle_goto(DisasContext *ctx, target_ulong dest)
 {
     dest &= ~1;
@@ -5099,10 +5139,126 @@ static TCGv vle_ea_gpr(DisasContext *ctx, int rx, bool zero_is_zero)
     return ea;
 }
 
+/*
+ * VLEPEM Table A-1: RX/RY/RZ nibble 0..7 is r0..r7 and 8..15 is r24..r31.
+ * ARY nibble 0 is r8 and nibble 15 is r23.
+ */
+static int vle_gpr(int field)
+{
+    return field < 8 ? field : field + 16;
+}
+
+static int vle_ar(int field)
+{
+    return field + 8;
+}
+
+static target_ulong vle_ui5_bit(int ui5)
+{
+    return (target_ulong)1u << (31 - ui5);
+}
+
+static uint32_t vle_sci8(uint32_t insn)
+{
+    int fill_bit = (insn >> 10) & 1;
+    int scl = (insn >> 8) & 3;
+    uint32_t ui8 = insn & 0xff;
+    uint32_t fill = fill_bit ? 0xffu : 0;
+
+    switch (scl) {
+    case 0:
+        return (fill << 24) | (fill << 16) | (fill << 8) | ui8;
+    case 1:
+        return (fill << 24) | (fill << 16) | (ui8 << 8) | fill;
+    case 2:
+        return (fill << 24) | (ui8 << 16) | (fill << 8) | fill;
+    default:
+        return (ui8 << 24) | (fill << 16) | (fill << 8) | fill;
+    }
+}
+
+static uint32_t vle_split16(uint32_t insn, bool high_in_rd)
+{
+    uint32_t hi = high_in_rd ? (insn >> 21) & 31 : (insn >> 16) & 31;
+    return (hi << 11) | (insn & 0x7ff);
+}
+
+static void vle_branch_cond(DisasContext *ctx, bool take_if_set, int crf,
+                            int bit, target_ulong dest)
+{
+    TCGv_i32 tmp = tcg_temp_new_i32();
+    TCGLabel *skip = gen_new_label();
+
+    tcg_gen_andi_i32(tmp, cpu_crf[crf], 1 << (3 - bit));
+    tcg_gen_brcondi_i32(take_if_set ? TCG_COND_EQ : TCG_COND_NE, tmp, 0, skip);
+    tcg_gen_movi_tl(cpu_nip, dest & ~(target_ulong)1);
+    tcg_gen_lookup_and_goto_ptr();
+    gen_set_label(skip);
+}
+
+static void vle_shift_imm(DisasContext *ctx, int rx, int sh, bool arithmetic,
+                          bool right)
+{
+    if (sh >= 32) {
+        if (arithmetic && right) {
+            tcg_gen_sari_tl(cpu_gpr[rx], cpu_gpr[rx], 31);
+        } else {
+            tcg_gen_movi_tl(cpu_gpr[rx], 0);
+        }
+        return;
+    }
+    if (!right) {
+        tcg_gen_shli_tl(cpu_gpr[rx], cpu_gpr[rx], sh);
+    } else if (arithmetic) {
+        tcg_gen_sari_tl(cpu_gpr[rx], cpu_gpr[rx], sh);
+    } else {
+        tcg_gen_shri_tl(cpu_gpr[rx], cpu_gpr[rx], sh);
+    }
+}
+
+static void vle_shift_reg(DisasContext *ctx, int rx, int ry, bool arithmetic,
+                          bool right)
+{
+    TCGv sh = tcg_temp_new();
+    TCGv low = tcg_temp_new();
+    TCGv res = tcg_temp_new();
+
+    tcg_gen_andi_tl(sh, cpu_gpr[ry], 63);
+    tcg_gen_andi_tl(low, sh, 31);
+    if (!right) {
+        tcg_gen_shl_tl(res, cpu_gpr[rx], low);
+    } else if (arithmetic) {
+        tcg_gen_sar_tl(res, cpu_gpr[rx], low);
+    } else {
+        tcg_gen_shr_tl(res, cpu_gpr[rx], low);
+    }
+    if (arithmetic && right) {
+        TCGv sign = tcg_temp_new();
+        tcg_gen_sari_tl(sign, cpu_gpr[rx], 31);
+        tcg_gen_movcond_tl(TCG_COND_GEU, cpu_gpr[rx], sh,
+                           tcg_constant_tl(32), sign, res);
+    } else {
+        tcg_gen_movcond_tl(TCG_COND_GEU, cpu_gpr[rx], sh,
+                           tcg_constant_tl(32), tcg_constant_tl(0), res);
+    }
+}
+
+static bool vle_priv_exit(DisasContext *ctx, void (*helper)(TCGv_ptr))
+{
+    if (ctx->pr) {
+        gen_priv_opc(ctx);
+        return true;
+    }
+    helper(tcg_env);
+    ctx->base.is_jmp = DISAS_EXIT;
+    return true;
+}
+
 static bool decode_vle16(DisasContext *ctx, uint16_t insn)
 {
-    int rx = insn & 0xf;
-    int ry = (insn >> 4) & 0xf;
+    int rx = vle_gpr(insn & 0xf);
+    int ry = vle_gpr((insn >> 4) & 0xf);
+    int ui5 = (insn >> 4) & 0x1f;
     TCGv ea;
 
     if ((insn & 0xff00) == 0x0400) {
@@ -5113,6 +5269,14 @@ static bool decode_vle16(DisasContext *ctx, uint16_t insn)
         tcg_gen_sub_tl(cpu_gpr[rx], cpu_gpr[rx], cpu_gpr[ry]);
         return true;
     }
+    if ((insn & 0xff00) == 0x0700) {
+        tcg_gen_sub_tl(cpu_gpr[rx], cpu_gpr[ry], cpu_gpr[rx]);
+        return true;
+    }
+    if ((insn & 0xff00) == 0x0500) {
+        tcg_gen_mul_tl(cpu_gpr[rx], cpu_gpr[rx], cpu_gpr[ry]);
+        return true;
+    }
     if ((insn & 0xff00) == 0x0100) {
         tcg_gen_mov_tl(cpu_gpr[rx], cpu_gpr[ry]);
         return true;
@@ -5121,8 +5285,11 @@ static bool decode_vle16(DisasContext *ctx, uint16_t insn)
         tcg_gen_or_tl(cpu_gpr[rx], cpu_gpr[rx], cpu_gpr[ry]);
         return true;
     }
-    if ((insn & 0xff00) == 0x4600) {
+    if ((insn & 0xfe00) == 0x4600) {
         tcg_gen_and_tl(cpu_gpr[rx], cpu_gpr[rx], cpu_gpr[ry]);
+        if (insn & 0x100) {
+            gen_set_Rc0(ctx, cpu_gpr[rx]);
+        }
         return true;
     }
     if ((insn & 0xff00) == 0x4500) {
@@ -5131,35 +5298,204 @@ static bool decode_vle16(DisasContext *ctx, uint16_t insn)
         tcg_gen_and_tl(cpu_gpr[rx], cpu_gpr[rx], n);
         return true;
     }
+    if ((insn & 0xff00) == 0x4200) {
+        vle_shift_reg(ctx, rx, ry, false, false);
+        return true;
+    }
+    if ((insn & 0xff00) == 0x4000) {
+        vle_shift_reg(ctx, rx, ry, false, true);
+        return true;
+    }
+    if ((insn & 0xff00) == 0x4100) {
+        vle_shift_reg(ctx, rx, ry, true, true);
+        return true;
+    }
     if ((insn & 0xff00) == 0x0c00) {
         gen_op_cmp(cpu_gpr[rx], cpu_gpr[ry], 1, 0);
         return true;
     }
+    if ((insn & 0xff00) == 0x0d00) {
+        gen_op_cmp(cpu_gpr[rx], cpu_gpr[ry], 0, 0);
+        return true;
+    }
+    if ((insn & 0xff00) == 0x0e00) {
+        TCGv a = tcg_temp_new();
+        TCGv b = tcg_temp_new();
+        tcg_gen_ext16s_tl(a, cpu_gpr[rx]);
+        tcg_gen_ext16s_tl(b, cpu_gpr[ry]);
+        gen_op_cmp(a, b, 1, 0);
+        return true;
+    }
+    if ((insn & 0xff00) == 0x0f00) {
+        TCGv a = tcg_temp_new();
+        TCGv b = tcg_temp_new();
+        tcg_gen_ext16u_tl(a, cpu_gpr[rx]);
+        tcg_gen_ext16u_tl(b, cpu_gpr[ry]);
+        gen_op_cmp(a, b, 0, 0);
+        return true;
+    }
     if ((insn & 0xfe00) == 0x2000) {
-        int imm = ((insn >> 4) & 0x1f) + 1;
-        tcg_gen_addi_tl(cpu_gpr[rx], cpu_gpr[rx], imm);
+        tcg_gen_addi_tl(cpu_gpr[rx], cpu_gpr[rx], ui5 + 1);
+        return true;
+    }
+    if ((insn & 0xfe00) == 0x2400) {
+        tcg_gen_subi_tl(cpu_gpr[rx], cpu_gpr[rx], ui5 + 1);
+        if (insn & 0x100) {
+            gen_set_Rc0(ctx, cpu_gpr[rx]);
+        }
+        return true;
+    }
+    if ((insn & 0xfe00) == 0x2200) {
+        gen_op_cmpi(cpu_gpr[rx], ui5 + 1, 0, 0);
         return true;
     }
     if ((insn & 0xfe00) == 0x2a00) {
-        gen_op_cmpi(cpu_gpr[rx], (insn >> 4) & 0x1f, 1, 0);
+        gen_op_cmpi(cpu_gpr[rx], ui5, 1, 0);
+        return true;
+    }
+    if ((insn & 0xfe00) == 0x2e00) {
+        tcg_gen_andi_tl(cpu_gpr[rx], cpu_gpr[rx], ui5);
+        return true;
+    }
+    if ((insn & 0xfe00) == 0x2c00) {
+        target_ulong mask = ui5 == 0 ? (target_ulong)0xffffffffu
+                                      : ((target_ulong)1 << ui5) - 1;
+        tcg_gen_movi_tl(cpu_gpr[rx], mask);
+        return true;
+    }
+    if ((insn & 0xfe00) == 0x6000) {
+        tcg_gen_andi_tl(cpu_gpr[rx], cpu_gpr[rx], ~vle_ui5_bit(ui5));
+        return true;
+    }
+    if ((insn & 0xfe00) == 0x6200) {
+        tcg_gen_movi_tl(cpu_gpr[rx], vle_ui5_bit(ui5));
+        return true;
+    }
+    if ((insn & 0xfe00) == 0x6400) {
+        tcg_gen_ori_tl(cpu_gpr[rx], cpu_gpr[rx], vle_ui5_bit(ui5));
+        return true;
+    }
+    if ((insn & 0xfe00) == 0x6600) {
+        TCGv masked = tcg_temp_new();
+        TCGLabel *one = gen_new_label();
+        TCGLabel *done = gen_new_label();
+
+        tcg_gen_andi_tl(masked, cpu_gpr[rx], vle_ui5_bit(ui5));
+        tcg_gen_brcondi_tl(TCG_COND_NE, masked, 0, one);
+        tcg_gen_movi_i32(cpu_crf[0], CRF_EQ);
+        tcg_gen_br(done);
+        gen_set_label(one);
+        tcg_gen_movi_i32(cpu_crf[0], CRF_GT);
+        gen_set_label(done);
+        tcg_gen_or_i32(cpu_crf[0], cpu_crf[0], cpu_so);
+        return true;
+    }
+    if ((insn & 0xfe00) == 0x6c00) {
+        vle_shift_imm(ctx, rx, ui5, false, false);
+        return true;
+    }
+    if ((insn & 0xfe00) == 0x6800) {
+        vle_shift_imm(ctx, rx, ui5, false, true);
+        return true;
+    }
+    if ((insn & 0xfe00) == 0x6a00) {
+        vle_shift_imm(ctx, rx, ui5, true, true);
         return true;
     }
     if ((insn & 0xf800) == 0x4800) {
         tcg_gen_movi_tl(cpu_gpr[rx], (insn >> 4) & 0x7f);
         return true;
     }
+    if ((insn & 0xfff0) == 0x0020) {
+        tcg_gen_not_tl(cpu_gpr[rx], cpu_gpr[rx]);
+        return true;
+    }
     if ((insn & 0xfff0) == 0x0030) {
         tcg_gen_neg_tl(cpu_gpr[rx], cpu_gpr[rx]);
+        return true;
+    }
+    if ((insn & 0xfff0) == 0x00d0) {
+        tcg_gen_ext8s_tl(cpu_gpr[rx], cpu_gpr[rx]);
+        return true;
+    }
+    if ((insn & 0xfff0) == 0x00f0) {
+        tcg_gen_ext16s_tl(cpu_gpr[rx], cpu_gpr[rx]);
+        return true;
+    }
+    if ((insn & 0xfff0) == 0x00c0) {
+        tcg_gen_andi_tl(cpu_gpr[rx], cpu_gpr[rx], 0xff);
+        return true;
+    }
+    if ((insn & 0xfff0) == 0x00e0) {
+        tcg_gen_andi_tl(cpu_gpr[rx], cpu_gpr[rx], 0xffff);
+        return true;
+    }
+    if ((insn & 0xfff0) == 0x0080) {
+        tcg_gen_mov_tl(cpu_gpr[rx], cpu_lr);
+        return true;
+    }
+    if ((insn & 0xfff0) == 0x0090) {
+        tcg_gen_mov_tl(cpu_lr, cpu_gpr[rx]);
+        return true;
+    }
+    if ((insn & 0xfff0) == 0x00a0) {
+        tcg_gen_mov_tl(cpu_gpr[rx], cpu_ctr);
+        return true;
+    }
+    if ((insn & 0xfff0) == 0x00b0) {
+        tcg_gen_mov_tl(cpu_ctr, cpu_gpr[rx]);
+        return true;
+    }
+    if ((insn & 0xff00) == 0x0300) {
+        tcg_gen_mov_tl(cpu_gpr[rx], cpu_gpr[vle_ar((insn >> 4) & 0xf)]);
+        return true;
+    }
+    if ((insn & 0xff00) == 0x0200) {
+        tcg_gen_mov_tl(cpu_gpr[vle_ar((insn >> 4) & 0xf)], cpu_gpr[rx]);
         return true;
     }
     if ((insn & 0xfffe) == 0x0004) {
         if (insn & 1) {
             tcg_gen_movi_tl(cpu_lr, ctx->cia + 2);
         }
-        tcg_gen_andi_tl(cpu_nip, cpu_lr, ~1);
+        tcg_gen_andi_tl(cpu_nip, cpu_lr, ~(target_ulong)1);
         gen_lookup_and_goto_ptr(ctx);
         ctx->base.is_jmp = DISAS_NORETURN;
         return true;
+    }
+    if ((insn & 0xfffe) == 0x0006) {
+        if (insn & 1) {
+            tcg_gen_movi_tl(cpu_lr, ctx->cia + 2);
+        }
+        tcg_gen_andi_tl(cpu_nip, cpu_ctr, ~(target_ulong)1);
+        gen_lookup_and_goto_ptr(ctx);
+        ctx->base.is_jmp = DISAS_NORETURN;
+        return true;
+    }
+    if (insn == 0x0001) {
+        ctx->base.is_jmp = DISAS_TOO_MANY;
+        return true;
+    }
+    if (insn == 0x0002) {
+        gen_exception(ctx, POWERPC_EXCP_SYSCALL);
+        return true;
+    }
+    if (insn == 0x0008 || insn == 0x0009 || insn == 0x000a || insn == 0x000b) {
+#if defined(CONFIG_USER_ONLY)
+        gen_priv_opc(ctx);
+        return true;
+#else
+        if (insn == 0x0008) {
+            return vle_priv_exit(ctx, gen_helper_RFI);
+        }
+        if (insn == 0x0009) {
+            return vle_priv_exit(ctx, gen_helper_rfci);
+        }
+        if (insn == 0x000a) {
+            return vle_priv_exit(ctx, gen_helper_rfdi);
+        }
+        return vle_priv_exit(ctx, gen_helper_rfmci);
+#endif
     }
     if ((insn & 0xfe00) == 0xe800) {
         int8_t bd8 = insn & 0xff;
@@ -5169,11 +5505,18 @@ static bool decode_vle16(DisasContext *ctx, uint16_t insn)
         vle_goto(ctx, ctx->cia + ((target_long)bd8 << 1));
         return true;
     }
+    if ((insn & 0xf800) == 0xe000) {
+        int bo = (insn >> 10) & 1;
+        int bi = (insn >> 8) & 3;
+        int8_t bd8 = insn & 0xff;
+        vle_branch_cond(ctx, bo, 0, bi, ctx->cia + ((target_long)bd8 << 1));
+        return true;
+    }
     if ((insn & 0xf000) == 0x8000 || (insn & 0xf000) == 0x9000 ||
         (insn & 0xf000) == 0xa000 || (insn & 0xf000) == 0xb000 ||
         (insn & 0xf000) == 0xc000 || (insn & 0xf000) == 0xd000) {
         int sd4 = (insn >> 8) & 0xf;
-        int rz = (insn >> 4) & 0xf;
+        int rz = vle_gpr((insn >> 4) & 0xf);
         int shift = ((insn >> 12) == 0xa || (insn >> 12) == 0xb) ? 1 :
                     ((insn >> 12) == 0xc || (insn >> 12) == 0xd) ? 2 : 0;
         bool store = (insn >> 12) & 1;
@@ -5198,6 +5541,261 @@ static bool decode_vle16(DisasContext *ctx, uint16_t insn)
     return false;
 }
 
+static bool vle_dform(DisasContext *ctx, uint32_t insn)
+{
+    unsigned opc = insn >> 26;
+    int rt = (insn >> 21) & 31;
+    int ra = (insn >> 16) & 31;
+    int16_t d = insn;
+    TCGv ea = vle_ea_gpr(ctx, ra, true);
+
+    tcg_gen_addi_tl(ea, ea, d);
+    switch (opc) {
+    case 12:
+        gen_qemu_ld8u(ctx, cpu_gpr[rt], ea);
+        break;
+    case 13:
+        gen_qemu_st8(ctx, cpu_gpr[rt], ea);
+        break;
+    case 14:
+        gen_qemu_ld16s(ctx, cpu_gpr[rt], ea);
+        break;
+    case 20:
+        gen_qemu_ld32u(ctx, cpu_gpr[rt], ea);
+        break;
+    case 21:
+        gen_qemu_st32(ctx, cpu_gpr[rt], ea);
+        break;
+    case 22:
+        gen_qemu_ld16u(ctx, cpu_gpr[rt], ea);
+        break;
+    case 23:
+        gen_qemu_st16(ctx, cpu_gpr[rt], ea);
+        break;
+    default:
+        return false;
+    }
+    return true;
+}
+
+static bool vle_sci8_arith(DisasContext *ctx, uint32_t insn)
+{
+    int rd = (insn >> 21) & 31;
+    int ra = (insn >> 16) & 31;
+    int rc = (insn >> 11) & 1;
+    uint32_t imm = vle_sci8(insn);
+    int op = (insn >> 12) & 0xf;
+
+    if ((insn & 0x8000) == 0) {
+        return false;
+    }
+    switch (op) {
+    case 0x8:
+        tcg_gen_addi_tl(cpu_gpr[rd], cpu_gpr[ra], imm);
+        if (rc) {
+            gen_set_Rc0(ctx, cpu_gpr[rd]);
+        }
+        return true;
+    case 0x9:
+        gen_op_arith_add(ctx, cpu_gpr[rd], cpu_gpr[ra], tcg_constant_tl(imm),
+                         cpu_ca, cpu_ca32, false, true, false, rc);
+        return true;
+    case 0xa:
+        if (((insn >> 11) & 1) == 0) {
+            tcg_gen_muli_tl(cpu_gpr[rd], cpu_gpr[ra], (target_long)imm);
+            return true;
+        }
+        gen_op_cmpi(cpu_gpr[ra], (target_long)(int32_t)imm,
+                    (insn & 0x00800000) ? 0 : 1, (insn >> 21) & 3);
+        return true;
+    case 0xb: {
+        TCGv neg = tcg_temp_new();
+        tcg_gen_not_tl(neg, cpu_gpr[ra]);
+        tcg_gen_addi_tl(neg, neg, 1);
+        gen_op_arith_add(ctx, cpu_gpr[rd], neg, tcg_constant_tl(imm),
+                         cpu_ca, cpu_ca32, false, true, false, rc);
+        return true;
+    }
+    case 0xc:
+        tcg_gen_andi_tl(cpu_gpr[ra], cpu_gpr[rd], imm);
+        if (rc) {
+            gen_set_Rc0(ctx, cpu_gpr[ra]);
+        }
+        return true;
+    case 0xd:
+        tcg_gen_ori_tl(cpu_gpr[ra], cpu_gpr[rd], imm);
+        if (rc) {
+            gen_set_Rc0(ctx, cpu_gpr[ra]);
+        }
+        return true;
+    case 0xe:
+        tcg_gen_xori_tl(cpu_gpr[ra], cpu_gpr[rd], imm);
+        if (rc) {
+            gen_set_Rc0(ctx, cpu_gpr[ra]);
+        }
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool vle_d8(DisasContext *ctx, uint32_t insn)
+{
+    int rd = (insn >> 21) & 31;
+    int ra = (insn >> 16) & 31;
+    int kind = (insn >> 8) & 0xff;
+    int8_t d8 = insn;
+    TCGv ea;
+
+    if (insn & 0x8000) {
+        return false;
+    }
+    if (kind > 9 || kind == 7) {
+        return false;
+    }
+    if (ra == 0 || (kind <= 6 && ra == rd) ||
+        (kind >= 8 && rd <= ra)) {
+        gen_inval_exception(ctx, POWERPC_EXCP_INVAL_INVAL);
+        return true;
+    }
+    ea = vle_ea_gpr(ctx, ra, true);
+    tcg_gen_addi_tl(ea, ea, d8);
+    switch (kind) {
+    case 0:
+        gen_qemu_ld8u(ctx, cpu_gpr[rd], ea);
+        break;
+    case 1:
+        gen_qemu_ld16u(ctx, cpu_gpr[rd], ea);
+        break;
+    case 2:
+        gen_qemu_ld32u(ctx, cpu_gpr[rd], ea);
+        break;
+    case 3:
+        gen_qemu_ld16s(ctx, cpu_gpr[rd], ea);
+        break;
+    case 4:
+        gen_qemu_st8(ctx, cpu_gpr[rd], ea);
+        break;
+    case 5:
+        gen_qemu_st16(ctx, cpu_gpr[rd], ea);
+        break;
+    case 6:
+        gen_qemu_st32(ctx, cpu_gpr[rd], ea);
+        break;
+    case 8:
+    case 9: {
+        int r;
+        TCGv addr = tcg_temp_new();
+        tcg_gen_mov_tl(addr, ea);
+        for (r = rd; r < 32; r++) {
+            if (kind == 8) {
+                gen_qemu_ld32u(ctx, cpu_gpr[r], addr);
+            } else {
+                gen_qemu_st32(ctx, cpu_gpr[r], addr);
+            }
+            tcg_gen_addi_tl(addr, addr, 4);
+        }
+        break;
+    }
+    default:
+        return false;
+    }
+    if (kind <= 6) {
+        tcg_gen_mov_tl(cpu_gpr[ra], ea);
+    }
+    return true;
+}
+
+static bool vle_i16(DisasContext *ctx, uint32_t insn)
+{
+    int sub = (insn >> 11) & 0x1f;
+    int rd = (insn >> 21) & 31;
+    int ra = (insn >> 16) & 31;
+    uint32_t ui_ra = vle_split16(insn, true);
+    uint32_t ui_rd = vle_split16(insn, false);
+    int32_t si_ra = (int32_t)(ui_ra << 16) >> 16;
+
+    switch (sub) {
+    case 0x00: {
+        uint32_t li = (((insn >> 11) & 0xf) << 16) |
+                      (((insn >> 16) & 0x1f) << 11) |
+                      (insn & 0x7ff);
+        tcg_gen_movi_tl(cpu_gpr[rd], (target_long)((int32_t)(li << 12) >> 12));
+        return true;
+    }
+    case 0x11:
+        tcg_gen_addi_tl(cpu_gpr[ra], cpu_gpr[ra], si_ra);
+        gen_set_Rc0(ctx, cpu_gpr[ra]);
+        return true;
+    case 0x12:
+        tcg_gen_addi_tl(cpu_gpr[ra], cpu_gpr[ra], (target_long)ui_ra << 16);
+        return true;
+    case 0x13:
+        gen_op_cmpi(cpu_gpr[ra], si_ra, 1, 0);
+        return true;
+    case 0x14:
+        tcg_gen_muli_tl(cpu_gpr[ra], cpu_gpr[ra], si_ra);
+        return true;
+    case 0x15:
+        gen_op_cmpi(cpu_gpr[ra], ui_ra, 0, 0);
+        return true;
+    case 0x16: {
+        TCGv a = tcg_temp_new();
+        tcg_gen_ext16s_tl(a, cpu_gpr[ra]);
+        gen_op_cmpi(a, si_ra, 1, 0);
+        return true;
+    }
+    case 0x17: {
+        TCGv a = tcg_temp_new();
+        tcg_gen_ext16u_tl(a, cpu_gpr[ra]);
+        gen_op_cmpi(a, ui_ra & 0xffff, 0, 0);
+        return true;
+    }
+    case 0x19:
+        tcg_gen_andi_tl(cpu_gpr[rd], cpu_gpr[rd], ui_rd);
+        gen_set_Rc0(ctx, cpu_gpr[rd]);
+        return true;
+    case 0x1a:
+        tcg_gen_ori_tl(cpu_gpr[rd], cpu_gpr[rd], ui_rd << 16);
+        return true;
+    case 0x18:
+        tcg_gen_ori_tl(cpu_gpr[rd], cpu_gpr[rd], ui_rd);
+        return true;
+    case 0x1c:
+        tcg_gen_movi_tl(cpu_gpr[rd], (target_ulong)ui_rd << 16);
+        return true;
+    case 0x1d:
+        tcg_gen_andi_tl(cpu_gpr[rd], cpu_gpr[rd], (target_ulong)ui_rd << 16);
+        gen_set_Rc0(ctx, cpu_gpr[rd]);
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool vle_cmph32(DisasContext *ctx, uint32_t insn, bool sign)
+{
+    int crd = (insn >> 23) & 7;
+    int ra = (insn >> 16) & 31;
+    int rb = (insn >> 11) & 31;
+    TCGv a = tcg_temp_new();
+    TCGv b = tcg_temp_new();
+
+    if (crd > 7) {
+        return false;
+    }
+    if (sign) {
+        tcg_gen_ext16s_tl(a, cpu_gpr[ra]);
+        tcg_gen_ext16s_tl(b, cpu_gpr[rb]);
+        gen_op_cmp(a, b, 1, crd);
+    } else {
+        tcg_gen_ext16u_tl(a, cpu_gpr[ra]);
+        tcg_gen_ext16u_tl(b, cpu_gpr[rb]);
+        gen_op_cmp(a, b, 0, crd);
+    }
+    return true;
+}
+
 static bool decode_vle32(DisasContext *ctx, uint32_t insn)
 {
     unsigned opc = insn >> 26;
@@ -5210,43 +5808,89 @@ static bool decode_vle32(DisasContext *ctx, uint32_t insn)
         vle_goto(ctx, ctx->cia + disp);
         return true;
     }
-    if (opc == 12 || opc == 13 || opc == 14 || opc == 21 ||
-        opc == 22 || opc == 23) {
-        int rt = (insn >> 21) & 31;
-        int ra = (insn >> 16) & 31;
-        int16_t d = insn;
-        TCGv ea = vle_ea_gpr(ctx, ra, true);
+    if (opc == 30 && (insn & 0xffc00000) == 0x7a000000) {
+        int bo = (insn >> 20) & 3;
+        int bi = (insn >> 16) & 0xf;
+        int32_t bd = (int32_t)((insn & 0xfffe) << 16) >> 16;
+        target_ulong dest = ctx->cia + bd;
+        bool ctr = bo & 2;
+        bool ctr_zero = bo & 1;
+        TCGLabel *skip = gen_new_label();
 
-        tcg_gen_addi_tl(ea, ea, d);
-        switch (opc) {
-        case 12:
-            gen_qemu_ld8u(ctx, cpu_gpr[rt], ea);
-            break;
-        case 13:
-            gen_qemu_st8(ctx, cpu_gpr[rt], ea);
-            break;
-        case 14:
-            gen_qemu_ld16s(ctx, cpu_gpr[rt], ea);
-            break;
-        case 21:
-            gen_qemu_st32(ctx, cpu_gpr[rt], ea);
-            break;
-        case 22:
-            gen_qemu_ld16u(ctx, cpu_gpr[rt], ea);
-            break;
-        case 23:
-            gen_qemu_st16(ctx, cpu_gpr[rt], ea);
-            break;
+        if (bi > 15) {
+            return false;
+        }
+        if (insn & 1) {
+            tcg_gen_movi_tl(cpu_lr, ctx->cia + 4);
+        }
+        if (ctr) {
+            TCGv next = tcg_temp_new();
+            tcg_gen_subi_tl(next, cpu_ctr, 1);
+            tcg_gen_mov_tl(cpu_ctr, next);
+            tcg_gen_brcondi_tl(ctr_zero ? TCG_COND_NE : TCG_COND_EQ, next, 0,
+                               skip);
+        } else {
+            vle_branch_cond(ctx, bo & 1, bi >> 2, bi & 3, dest);
+            return true;
+        }
+        tcg_gen_movi_tl(cpu_nip, dest & ~(target_ulong)1);
+        tcg_gen_lookup_and_goto_ptr();
+        gen_set_label(skip);
+        return true;
+    }
+    if (opc == 29) {
+        int rs = (insn >> 21) & 31;
+        int ra = (insn >> 16) & 31;
+        int sh = (insn >> 11) & 31;
+        int mb = (insn >> 6) & 31;
+        int me = (insn >> 1) & 31;
+        uint32_t mask = 0;
+        int bit = mb;
+        TCGv rot = tcg_temp_new();
+
+        do {
+            mask |= 1u << (31 - bit);
+            if (bit == me) {
+                break;
+            }
+            bit = (bit + 1) & 31;
+        } while (bit != mb);
+        if (sh == 0) {
+            tcg_gen_mov_tl(rot, cpu_gpr[rs]);
+        } else {
+            TCGv hi = tcg_temp_new();
+            tcg_gen_shli_tl(rot, cpu_gpr[rs], sh);
+            tcg_gen_shri_tl(hi, cpu_gpr[rs], 32 - sh);
+            tcg_gen_or_tl(rot, rot, hi);
+        }
+        tcg_gen_andi_tl(rot, rot, mask);
+        if (insn & 1) {
+            tcg_gen_mov_tl(cpu_gpr[ra], rot);
+        } else {
+            tcg_gen_andi_tl(cpu_gpr[ra], cpu_gpr[ra], ~((target_ulong)mask));
+            tcg_gen_or_tl(cpu_gpr[ra], cpu_gpr[ra], rot);
         }
         return true;
     }
-    if ((insn & 0xfc00f800) == 0x7000e000) {
+    if (opc == 7) {
         int rd = (insn >> 21) & 31;
-        uint32_t ui = (((insn >> 16) & 31) << 11) | (insn & 0x7ff);
-        tcg_gen_movi_tl(cpu_gpr[rd], (target_ulong)ui << 16);
+        int ra = (insn >> 16) & 31;
+        tcg_gen_addi_tl(cpu_gpr[rd], cpu_gpr[ra], (int16_t)insn);
         return true;
     }
-    return false;
+    if (opc == 6) {
+        return vle_d8(ctx, insn) || vle_sci8_arith(ctx, insn);
+    }
+    if (opc == 28) {
+        return vle_i16(ctx, insn);
+    }
+    if ((insn & 0xfc0007fe) == 0x7c00001c) {
+        return vle_cmph32(ctx, insn, true);
+    }
+    if ((insn & 0xfc0007fe) == 0x7c00005c) {
+        return vle_cmph32(ctx, insn, false);
+    }
+    return vle_dform(ctx, insn);
 }
 
 static void ppc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
@@ -5264,7 +5908,7 @@ static void ppc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
               ctx->base.pc_next, ctx->mem_idx, (int)msr_ir);
 
     ctx->cia = pc = ctx->base.pc_next;
-    if (env->flags & POWERPC_FLAG_VLE_ONLY) {
+    if (e200_fetch_vle(env, pc)) {
         uint16_t first = translator_lduw_end(env, dcbase, pc, mo_endian);
         bool vle_ok;
 
@@ -5279,10 +5923,10 @@ static void ppc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
             ctx->base.pc_next = pc + 4;
             insn = ((uint32_t)first << 16) | second;
             ctx->opcode = insn;
-            if ((insn >> 26) == 31 || (insn >> 26) == 4) {
-                vle_ok = decode_insn32(ctx, insn) || decode_legacy(cpu, ctx, insn);
-            } else {
-                vle_ok = decode_vle32(ctx, insn);
+            vle_ok = decode_vle32(ctx, insn);
+            if (!vle_ok && ((insn >> 26) == 31 || (insn >> 26) == 4)) {
+                vle_ok = decode_insn32(ctx, insn) ||
+                         decode_legacy(cpu, ctx, insn);
             }
         } else {
             ctx->base.pc_next = pc + 2;
