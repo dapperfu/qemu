@@ -1,0 +1,91 @@
+id	class	requirement	state
+QEMU-SRS-CPU-001	parent	Pin LLVM SHA, upstream comparison SHA, and e200_references SHA.	Not started
+QEMU-SRS-CPU-002	parent	Enumerate programmable processors, aliases, and rejected names from the pin.	Not started
+QEMU-SRS-CPU-003	parent	Provide an exact CPU model for every Table 1 core.	Not started
+QEMU-SRS-CPU-004	parent	Execute LLVM bare-metal ELF for documented encodings and EABI.	Not started
+QEMU-SRS-CPU-005	parent	Implement applicable SPE, SPE2, EFPU, EFPU2, and LSP behavior.	Not started
+QEMU-SRS-CPU-006	parent	Distinguish virtual time, instruction count, timebase, and hardware cycles.	Not started
+QEMU-SRS-CPU-007	parent	Reject ambiguous family names. Keep machine selection separate from CPU selection.	Not started
+QEMU-SRS-MCU-001	parent	Provide a distinct machine for every Table 2 chip.	Not started
+QEMU-SRS-MCU-002	parent	Heterogeneous machines keep per-core CPU models.	Not started
+QEMU-SRS-MCU-003	parent	Lockstep checkers are not independent firmware targets.	Not started
+QEMU-SRS-MCU-004	parent	Expose implemented endpoints through the common SIL interface.	Not started
+QEMU-SRS-MCU-005	parent	Reject incompatible core overrides and unsupported silicon configurations.	Not started
+QEMU-SRS-VER-001	parent	Maintain bidirectional traceability.	Not started
+QEMU-SRS-VER-002	parent	Do not use LLVM output as the sole instruction oracle.	Not started
+QEMU-SRS-VER-003	parent	Record missing manuals and unverified behavior as blockers.	Not started
+QEMU-SRS-VER-004	parent	Follow atomic commits and produce SRS, design, interface, verification, and traceability artifacts.	Not started
+QEMU-SRS-VER-005	parent	Qualification evidence is not an ISO 26262 certification claim.	Not started
+QEMU-SRS-SYS-001	parent	Separate CPU, chip, package pin, and board net.	Not started
+QEMU-SRS-SYS-002	parent	Implement documented memory regions and boot modes within allocated scope.	Not started
+QEMU-SRS-SYS-003	parent	Follow documented clocks, resets, watchdogs, and interrupt routing.	Not started
+QEMU-SRS-PER-001	parent	Inventory every peripheral instance and model required register semantics.	Not started
+QEMU-SRS-PER-002	parent	Model documented GPIO and pin mux behavior.	Not started
+QEMU-SRS-PER-003	parent	ADC converts physical inputs. Do not inject result registers.	Not started
+QEMU-SRS-PER-004	parent	Model applicable timers and PWM.	Not started
+QEMU-SRS-PER-005	parent	Model applicable UART/LIN and CAN controllers.	Not started
+QEMU-SRS-PER-006	parent	Do not fabricate data for unsupported operations.	Not started
+QEMU-SRS-NET-001	parent	Map package pins to board nets from the schematic revision.	Not started
+QEMU-SRS-NET-002	parent	External drive respects mux, direction, and contention rules.	Not started
+QEMU-SRS-IO-001	parent	Expose a versioned runtime socket distinct from QMP and qtest.	Not started
+QEMU-SRS-IO-002	parent	Messages carry version, session, sequence, and virtual time.	Not started
+QEMU-SRS-IO-003	parent	Clients drive and observe pins and buses without direct register mutation.	Not started
+QEMU-SRS-IO-004	parent	Invalid drives, late inputs, and disconnects return specified errors.	Not started
+QEMU-SRS-IO-005	parent	Bus I/O uses modeled controllers and QEMU backends.	Not started
+QEMU-SRS-IO-006	parent	Capture and replay preserve ordered events.	Not started
+QEMU-SRS-TIME-001	parent	Deterministic mode advances only on authorized requests.	Not started
+QEMU-SRS-TIME-002	parent	Support virtual-time and instruction stepping where supported.	Not started
+QEMU-SRS-TIME-003	parent	Real-time mode reports lag. Unpaced mode does not sleep to pace.	Not started
+QEMU-SRS-TIME-004	parent	Clock domains, instruction count, timer ticks, and wall time stay distinct.	Not started
+QEMU-SRS-TIME-005	parent	Identical deterministic input yields an identical ordered output trace.	Not started
+QEMU-SRS-REL-001	parent	Each target has a capability manifest and verification status.	Not started
+QEMU-SRS-REL-002	parent	Host client, QEMU, and fixtures rebuild from pinned sources.	Not started
+QEMU-SRS-AUD-001	parent	Audit SPC570S50E1. Do not invent a core mapping.	Not started
+QEMU-SRS-AUD-002	parent	Assess checker cores per device. They are not application CPU targets.	Not started
+QEMU-SRS-AUD-003	parent	Preproduction MPC5777M rev 1.0 cores stay excluded.	Not started
+QEMU-SRS-AUD-004	parent	Ambiguous names do not silently select an ISA or device.	Not started
+QEMU-SRS-AUD-005	parent	Rejected compiler chip aliases may still be QEMU machine names.	Not started
+QEMU-SRS-AUD-006	parent	Reconcile SPC58NH92 topology before implementation closure.	Not started
+QEMU-SRS-AUD-007	parent	S32R274 and S32R372 stay mandatory and blocked until page-level authority is recorded.	Not started
+QEMU-SRS-CPU-101	cpu	Exact CPU model e200z0. Scope note: VLE only; integer.	Not started
+QEMU-SRS-CPU-102	cpu	Exact CPU model e200z0h. Scope note: VLE only; integer.	Not started
+QEMU-SRS-CPU-103	cpu	Exact CPU model e200z1. Scope note: Classic + VLE; integer; LLVM VLE gap recorded.	Not started
+QEMU-SRS-CPU-104	cpu	Exact CPU model e200z3. Scope note: Classic + VLE; SPE; embedded single precision.	Not started
+QEMU-SRS-CPU-105	cpu	Exact CPU model e200z4d. Scope note: Classic + VLE; SPE 1.1; see DR-001.	Not started
+QEMU-SRS-CPU-106	cpu	Exact CPU model e200z446n3. Scope note: Classic + VLE; SPE 1.1; EFPU2.	Not started
+QEMU-SRS-CPU-107	cpu	Exact CPU model e200z448n3. Scope note: Classic + VLE; SPE 1.1; EFPU2.	Not started
+QEMU-SRS-CPU-108	cpu	Exact CPU model e200z4251n3. Scope note: VLE only; scalar EFPU2; LSP.	Not started
+QEMU-SRS-CPU-109	cpu	Exact CPU model e200z425n3. Scope note: VLE only; scalar EFPU2; LSP.	Not started
+QEMU-SRS-CPU-110	cpu	Exact CPU model e200z425Bn3. Scope note: VLE only; scalar EFPU2; LSP.	Not started
+QEMU-SRS-CPU-111	cpu	Exact CPU model e200z4256n3. Scope note: VLE only; scalar EFPU2; LSP discrepancy DR-003.	Not started
+QEMU-SRS-CPU-112	cpu	Exact CPU model e200z4204n3. Scope note: VLE only; scalar embedded FP.	Not started
+QEMU-SRS-CPU-113	cpu	Exact CPU model e200z4201n3. Scope note: VLE only; scalar embedded FP.	Not started
+QEMU-SRS-CPU-114	cpu	Exact CPU model e200z210n3. Scope note: VLE only; integer; soft-float.	Not started
+QEMU-SRS-CPU-115	cpu	Exact CPU model e200z6. Scope note: Classic only; SPE; embedded single precision.	Not started
+QEMU-SRS-CPU-116	cpu	Exact CPU model e200z6vle. Scope note: Classic + VLE; SPE; embedded single precision.	Not started
+QEMU-SRS-CPU-117	cpu	Exact CPU model e200z759n3. Scope note: Classic + VLE; SPE 1.1; EFPU2.	Not started
+QEMU-SRS-CPU-118	cpu	Exact CPU model e200z760. Scope note: Classic + VLE; SPE2; EFPU2; manual name e200z760n3.	Not started
+QEMU-SRS-CPU-119	cpu	Exact CPU model e200z710n3. Scope note: VLE only; scalar EFPU2.	Not started
+QEMU-SRS-CPU-120	cpu	Exact CPU model e200z7260n3. Scope note: VLE only; SPE2; vector embedded FP.	Not started
+QEMU-SRS-MCU-101	mcu	Machine MPC5604P. Starting topology: e200z0h. Reference to establish: MPC560XPRM.	Not started
+QEMU-SRS-MCU-102	mcu	Machine MPC5607B. Starting topology: e200z0h. Reference to establish: MPC5607BRM.	Not started
+QEMU-SRS-MCU-103	mcu	Machine SPC560B50. Starting topology: e200z0h. Reference to establish: RM0017.	Not started
+QEMU-SRS-MCU-104	mcu	Machine MPC5534. Starting topology: e200z3. Reference to establish: MPC5534RM.	Not started
+QEMU-SRS-MCU-105	mcu	Machine MPC5644A. Starting topology: e200z448n3. Reference to establish: MPC5644ARM.	Not started
+QEMU-SRS-MCU-106	mcu	Machine SPC564A80. Starting topology: e200z448n3. Reference to establish: RM0029.	Not started
+QEMU-SRS-MCU-107	mcu	Machine MPC5744P. Starting topology: e200z4251n3 plus e200z424 checker. Reference to establish: MPC5744PRM; AN4802.	Not started
+QEMU-SRS-MCU-108	mcu	Machine MPC5743R. Starting topology: e200z425n3 plus e200z424 checker. Reference to establish: AN5234; MPC5746RRM.	Not started
+QEMU-SRS-MCU-109	mcu	Machine MPC5746C. Starting topology: e200z4204n3 + e200z210n3. Reference to establish: MPC5746CRM.	Not started
+QEMU-SRS-MCU-110	mcu	Machine MPC5748G. Starting topology: 2 x e200z4204n3 + e200z210n3. Reference to establish: MPC5748GRM; AN4802.	Not started
+QEMU-SRS-MCU-111	mcu	Machine SPC58NH92. Starting topology: e200z4256n3; topology open DR-003. Reference to establish: RM0452.	Not started
+QEMU-SRS-MCU-112	mcu	Machine SPC56EL60. Starting topology: e200z4d; lockstep/RCCU. Reference to establish: RM0032.	Not started
+QEMU-SRS-MCU-113	mcu	Machine MPC5553. Starting topology: e200z6. Reference to establish: MPC5553_MPC5554_RM.	Not started
+QEMU-SRS-MCU-114	mcu	Machine MPC5554. Starting topology: e200z6. Reference to establish: MPC5553_MPC5554_RM.	Not started
+QEMU-SRS-MCU-115	mcu	Machine MPC5565. Starting topology: e200z6vle. Reference to establish: MPC5565RM.	Not started
+QEMU-SRS-MCU-116	mcu	Machine MPC5566. Starting topology: e200z6vle. Reference to establish: MPC5566RM.	Not started
+QEMU-SRS-MCU-117	mcu	Machine MPC5674F. Starting topology: e200z760. Reference to establish: MPC5674FRM; e200z760RM.	Not started
+QEMU-SRS-MCU-118	mcu	Machine MPC5676R. Starting topology: 2 x e200z760. Reference to establish: MPC5676RRM.	Not started
+QEMU-SRS-MCU-119	mcu	Machine MPC5777C. Starting topology: e200z759n3. Reference to establish: MPC5777CRM; e200z759n3CRM.	Not started
+QEMU-SRS-MCU-120	mcu	Machine MPC5777M. Starting topology: 2 x e200z710n3 + e200z425Bn3; checker e200z709; rev 2.0. Reference to establish: MPC5777MRM; AN4802; LSPAPURM.	Not started
+QEMU-SRS-MCU-121	mcu	Machine S32R274. Starting topology: 2 x e200z7260n3 + e200z4201n3; checker e200z419; DR-004. Reference to establish: S32R274RM.	Not started
+QEMU-SRS-MCU-122	mcu	Machine S32R372. Starting topology: e200z7260n3; DR-004. Reference to establish: S32R372RM.	Not started
