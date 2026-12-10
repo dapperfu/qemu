@@ -48,3 +48,9 @@
 [submodule "roms/hexagon-hypervisor"]
 	path = roms/hexagon-hypervisor
 	url = https://gitlab.com/qemu-project/hexagon-hypervisor.git
+[submodule ".cursor/rules"]
+	path = .cursor/rules
+	url = https://github.com/dapperfu/cursor_rules.git
+[submodule "e200_references"]
+	path = e200_references
+	url = https://github.com/dapperfu/e200_references.git
