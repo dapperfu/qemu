@@ -5058,6 +5058,197 @@ static bool is_prefix_insn(DisasContext *ctx, uint32_t insn)
     return opc1(insn) == 1;
 }
 
+/*
+ * VLE length rule from VLEPEM Rev. 0 appendix opcode tables:
+ * a halfword whose top nibble is 1, 3, 5, or 7 is the first half of a
+ * 32-bit instruction. Every other top nibble is a 16-bit instruction.
+ * [Req: QEMU-SRS-CPU-005]
+ * [Reference: VLEPEM; e200_references/instructions/
+ *             Variable-Length Encoding Programming Environments Manual
+ *             [VLEPEM].pdf, Rev. 0, 07/2007]
+ */
+static bool vle_insn_is_32(uint16_t first)
+{
+    uint16_t nibble = first >> 12;
+
+    return nibble == 1 || nibble == 3 || nibble == 5 || nibble == 7;
+}
+
+static void vle_goto(DisasContext *ctx, target_ulong dest)
+{
+    dest &= ~1;
+    if (NARROW_MODE(ctx)) {
+        dest = (uint32_t)dest;
+    }
+    tcg_gen_movi_tl(cpu_nip, dest);
+    gen_lookup_and_goto_ptr(ctx);
+    ctx->base.is_jmp = DISAS_NORETURN;
+}
+
+static TCGv vle_ea_gpr(DisasContext *ctx, int rx, bool zero_is_zero)
+{
+    TCGv ea = tcg_temp_new();
+
+    if (zero_is_zero && rx == 0) {
+        tcg_gen_movi_tl(ea, 0);
+    } else if (NARROW_MODE(ctx)) {
+        tcg_gen_ext32u_tl(ea, cpu_gpr[rx]);
+    } else {
+        tcg_gen_mov_tl(ea, cpu_gpr[rx]);
+    }
+    return ea;
+}
+
+static bool decode_vle16(DisasContext *ctx, uint16_t insn)
+{
+    int rx = insn & 0xf;
+    int ry = (insn >> 4) & 0xf;
+    TCGv ea;
+
+    if ((insn & 0xff00) == 0x0400) {
+        tcg_gen_add_tl(cpu_gpr[rx], cpu_gpr[rx], cpu_gpr[ry]);
+        return true;
+    }
+    if ((insn & 0xff00) == 0x0600) {
+        tcg_gen_sub_tl(cpu_gpr[rx], cpu_gpr[rx], cpu_gpr[ry]);
+        return true;
+    }
+    if ((insn & 0xff00) == 0x0100) {
+        tcg_gen_mov_tl(cpu_gpr[rx], cpu_gpr[ry]);
+        return true;
+    }
+    if ((insn & 0xff00) == 0x4400) {
+        tcg_gen_or_tl(cpu_gpr[rx], cpu_gpr[rx], cpu_gpr[ry]);
+        return true;
+    }
+    if ((insn & 0xff00) == 0x4600) {
+        tcg_gen_and_tl(cpu_gpr[rx], cpu_gpr[rx], cpu_gpr[ry]);
+        return true;
+    }
+    if ((insn & 0xff00) == 0x4500) {
+        TCGv n = tcg_temp_new();
+        tcg_gen_not_tl(n, cpu_gpr[ry]);
+        tcg_gen_and_tl(cpu_gpr[rx], cpu_gpr[rx], n);
+        return true;
+    }
+    if ((insn & 0xff00) == 0x0c00) {
+        gen_op_cmp(cpu_gpr[rx], cpu_gpr[ry], 1, 0);
+        return true;
+    }
+    if ((insn & 0xfe00) == 0x2000) {
+        int imm = ((insn >> 4) & 0x1f) + 1;
+        tcg_gen_addi_tl(cpu_gpr[rx], cpu_gpr[rx], imm);
+        return true;
+    }
+    if ((insn & 0xfe00) == 0x2a00) {
+        gen_op_cmpi(cpu_gpr[rx], (insn >> 4) & 0x1f, 1, 0);
+        return true;
+    }
+    if ((insn & 0xf800) == 0x4800) {
+        tcg_gen_movi_tl(cpu_gpr[rx], (insn >> 4) & 0x7f);
+        return true;
+    }
+    if ((insn & 0xfff0) == 0x0030) {
+        tcg_gen_neg_tl(cpu_gpr[rx], cpu_gpr[rx]);
+        return true;
+    }
+    if ((insn & 0xfffe) == 0x0004) {
+        if (insn & 1) {
+            tcg_gen_movi_tl(cpu_lr, ctx->cia + 2);
+        }
+        tcg_gen_andi_tl(cpu_nip, cpu_lr, ~1);
+        gen_lookup_and_goto_ptr(ctx);
+        ctx->base.is_jmp = DISAS_NORETURN;
+        return true;
+    }
+    if ((insn & 0xfe00) == 0xe800) {
+        int8_t bd8 = insn & 0xff;
+        if (insn & 0x100) {
+            tcg_gen_movi_tl(cpu_lr, ctx->cia + 2);
+        }
+        vle_goto(ctx, ctx->cia + ((target_long)bd8 << 1));
+        return true;
+    }
+    if ((insn & 0xf000) == 0x8000 || (insn & 0xf000) == 0x9000 ||
+        (insn & 0xf000) == 0xa000 || (insn & 0xf000) == 0xb000 ||
+        (insn & 0xf000) == 0xc000 || (insn & 0xf000) == 0xd000) {
+        int sd4 = (insn >> 8) & 0xf;
+        int rz = (insn >> 4) & 0xf;
+        int shift = ((insn >> 12) == 0xa || (insn >> 12) == 0xb) ? 1 :
+                    ((insn >> 12) == 0xc || (insn >> 12) == 0xd) ? 2 : 0;
+        bool store = (insn >> 12) & 1;
+
+        ea = vle_ea_gpr(ctx, rx, false);
+        tcg_gen_addi_tl(ea, ea, sd4 << shift);
+        if (!store && shift == 0) {
+            gen_qemu_ld8u(ctx, cpu_gpr[rz], ea);
+        } else if (!store && shift == 1) {
+            gen_qemu_ld16u(ctx, cpu_gpr[rz], ea);
+        } else if (!store) {
+            gen_qemu_ld32u(ctx, cpu_gpr[rz], ea);
+        } else if (shift == 0) {
+            gen_qemu_st8(ctx, cpu_gpr[rz], ea);
+        } else if (shift == 1) {
+            gen_qemu_st16(ctx, cpu_gpr[rz], ea);
+        } else {
+            gen_qemu_st32(ctx, cpu_gpr[rz], ea);
+        }
+        return true;
+    }
+    return false;
+}
+
+static bool decode_vle32(DisasContext *ctx, uint32_t insn)
+{
+    unsigned opc = insn >> 26;
+
+    if (opc == 30 && (insn & 0x02000000) == 0) {
+        int32_t disp = (int32_t)((insn & 0x01fffffe) << 1) >> 1;
+        if (insn & 1) {
+            tcg_gen_movi_tl(cpu_lr, ctx->cia + 4);
+        }
+        vle_goto(ctx, ctx->cia + disp);
+        return true;
+    }
+    if (opc == 12 || opc == 13 || opc == 14 || opc == 21 ||
+        opc == 22 || opc == 23) {
+        int rt = (insn >> 21) & 31;
+        int ra = (insn >> 16) & 31;
+        int16_t d = insn;
+        TCGv ea = vle_ea_gpr(ctx, ra, true);
+
+        tcg_gen_addi_tl(ea, ea, d);
+        switch (opc) {
+        case 12:
+            gen_qemu_ld8u(ctx, cpu_gpr[rt], ea);
+            break;
+        case 13:
+            gen_qemu_st8(ctx, cpu_gpr[rt], ea);
+            break;
+        case 14:
+            gen_qemu_ld16s(ctx, cpu_gpr[rt], ea);
+            break;
+        case 21:
+            gen_qemu_st32(ctx, cpu_gpr[rt], ea);
+            break;
+        case 22:
+            gen_qemu_ld16u(ctx, cpu_gpr[rt], ea);
+            break;
+        case 23:
+            gen_qemu_st16(ctx, cpu_gpr[rt], ea);
+            break;
+        }
+        return true;
+    }
+    if ((insn & 0xfc00f800) == 0x7000e000) {
+        int rd = (insn >> 21) & 31;
+        uint32_t ui = (((insn >> 16) & 31) << 11) | (insn & 0x7ff);
+        tcg_gen_movi_tl(cpu_gpr[rd], (target_ulong)ui << 16);
+        return true;
+    }
+    return false;
+}
+
 static void ppc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
 {
     DisasContext *ctx = container_of(dcbase, DisasContext, base);
@@ -5073,14 +5264,37 @@ static void ppc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
               ctx->base.pc_next, ctx->mem_idx, (int)msr_ir);
 
     ctx->cia = pc = ctx->base.pc_next;
-    /*
-     * VLE-only e200 cores must not execute the fetched bits as a
-     * classic opcode. The VLE decoder is not implemented yet.
-     * [Req: QEMU-SRS-CPU-005]
-     */
     if (env->flags & POWERPC_FLAG_VLE_ONLY) {
-        ctx->base.pc_next = pc + 4;
-        gen_invalid(ctx);
+        uint16_t first = translator_lduw_end(env, dcbase, pc, mo_endian);
+        bool vle_ok;
+
+        if ((pc & ~TARGET_PAGE_MASK) == TARGET_PAGE_SIZE - 2 &&
+            vle_insn_is_32(first)) {
+            gen_exception_err(ctx, POWERPC_EXCP_ALIGN, POWERPC_EXCP_ALIGN_INSN);
+            return;
+        }
+        if (vle_insn_is_32(first)) {
+            uint16_t second = translator_lduw_end(env, dcbase, pc + 2,
+                                                   mo_endian);
+            ctx->base.pc_next = pc + 4;
+            insn = ((uint32_t)first << 16) | second;
+            ctx->opcode = insn;
+            if ((insn >> 26) == 31 || (insn >> 26) == 4) {
+                vle_ok = decode_insn32(ctx, insn) || decode_legacy(cpu, ctx, insn);
+            } else {
+                vle_ok = decode_vle32(ctx, insn);
+            }
+        } else {
+            ctx->base.pc_next = pc + 2;
+            vle_ok = decode_vle16(ctx, first);
+        }
+        if (!vle_ok) {
+            gen_invalid(ctx);
+        }
+        if (ctx->base.is_jmp == DISAS_NEXT &&
+            !(ctx->base.pc_next & ~TARGET_PAGE_MASK)) {
+            ctx->base.is_jmp = DISAS_TOO_MANY;
+        }
         return;
     }
     insn = translator_ldl_end(env, dcbase, pc, mo_endian);
