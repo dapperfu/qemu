@@ -186,7 +186,7 @@ qtests_mips64 = qtests_mips
 qtests_mips64el = qtests_mips
 
 qtests_ppc = \
-  (config_all_devices.has_key('CONFIG_E200_FIXTURE') ? ['e200-fixture-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_E200_FIXTURE') ? ['e200-fixture-test', 'e200-vle-test'] : []) + \
   qtests_filter + \
   (config_all_devices.has_key('CONFIG_ISA_TESTDEV') ? ['endianness-test'] : []) +            \
   (config_all_accel.has_key('CONFIG_TCG') ? ['prom-env-test'] : []) +                              \

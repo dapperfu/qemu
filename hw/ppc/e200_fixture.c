@@ -26,6 +26,10 @@
 #include "hw/ppc/ppc.h"
 #include "system/address-spaces.h"
 #include "system/system.h"
+#include "system/runstate.h"
+#include "system/reset.h"
+#include "hw/core/loader.h"
+#include "exec/page-protection.h"
 #include "qemu/timer.h"
 
 #define TYPE_E200_FIXTURE_NET "e200-fixture-net"
@@ -373,10 +377,126 @@ static const TypeInfo fixture_machine_info = {
     .class_init = fixture_machine_class_init,
 };
 
+#define TYPE_E200_CPU_EXIT "e200-cpu-exit"
+OBJECT_DECLARE_SIMPLE_TYPE(E200CpuExit, E200_CPU_EXIT)
+
+struct E200CpuExit {
+    SysBusDevice parent_obj;
+    MemoryRegion mmio;
+};
+
+static uint64_t e200_cpu_exit_read(void *opaque, hwaddr addr, unsigned size)
+{
+    return 0;
+}
+
+static void e200_cpu_exit_write(void *opaque, hwaddr addr, uint64_t value,
+                                unsigned size)
+{
+    qemu_system_shutdown_request_with_code(SHUTDOWN_CAUSE_GUEST_SHUTDOWN,
+                                           value & 0xff);
+}
+
+static const MemoryRegionOps e200_cpu_exit_ops = {
+    .read = e200_cpu_exit_read,
+    .write = e200_cpu_exit_write,
+    .endianness = DEVICE_BIG_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+};
+
+static void e200_cpu_exit_init(Object *obj)
+{
+    E200CpuExit *dev = E200_CPU_EXIT(obj);
+
+    memory_region_init_io(&dev->mmio, obj, &e200_cpu_exit_ops, dev,
+                          "e200-cpu-exit", 4);
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &dev->mmio);
+}
+
+static const TypeInfo e200_cpu_exit_info = {
+    .name = TYPE_E200_CPU_EXIT,
+    .parent = TYPE_SYS_BUS_DEVICE,
+    .instance_size = sizeof(E200CpuExit),
+    .instance_init = e200_cpu_exit_init,
+};
+
+typedef struct E200CpuMachineState {
+    MachineState parent_obj;
+    PowerPCCPU cpu;
+    E200CpuExit exit_dev;
+} E200CpuMachineState;
+
+static void e200_cpu_machine_init(MachineState *machine)
+{
+    E200CpuMachineState *ms = container_of(machine, E200CpuMachineState,
+                                           parent_obj);
+    /*
+     * Book E resets to 0xFFFFFFFC, which has room for one instruction.
+     * Branch to address 0, where the test image is loaded.
+     * e_b encoding: VLEPEM BD24, displacement +4.
+     */
+    static const uint8_t reset_branch[] = { 0x78, 0x00, 0x00, 0x04 };
+
+    object_initialize_child(OBJECT(ms), "cpu", &ms->cpu, machine->cpu_type);
+    qdev_realize(DEVICE(&ms->cpu), NULL, &error_fatal);
+    /*
+     * Book E fetch uses the TLB even when MSR[IR] is clear. Cover the
+     * reset vector and the test image with identity translations.
+     */
+    {
+        CPUPPCState *env = &ms->cpu.env;
+        int i;
+        for (i = 0; i < 2; i++) {
+            env->tlb.tlbe[i].EPN = (target_ulong)i << 31;
+            env->tlb.tlbe[i].RPN = (target_ulong)i << 31;
+            env->tlb.tlbe[i].size = 1u << 31;
+            env->tlb.tlbe[i].PID = 0;
+            env->tlb.tlbe[i].prot = PAGE_VALID | PAGE_READ | PAGE_WRITE |
+                                    PAGE_EXEC |
+                                    (PAGE_READ | PAGE_WRITE | PAGE_EXEC) << 4;
+        }
+    }
+    memory_region_add_subregion(get_system_memory(), 0, machine->ram);
+    rom_add_blob_fixed("e200-reset-branch", reset_branch,
+                       sizeof(reset_branch), 0xfffffffc);
+    object_initialize_child(OBJECT(ms), "exit", &ms->exit_dev,
+                            TYPE_E200_CPU_EXIT);
+    sysbus_realize(SYS_BUS_DEVICE(&ms->exit_dev), &error_fatal);
+    memory_region_add_subregion_overlap(
+        get_system_memory(), 0x10000,
+        sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->exit_dev), 0), 1);
+}
+
+static void e200_cpu_machine_class_init(ObjectClass *oc, const void *data)
+{
+    MachineClass *mc = MACHINE_CLASS(oc);
+    static const char * const valid_cpu_types[] = {
+        POWERPC_CPU_TYPE_NAME("e200z0"),
+        NULL,
+    };
+
+    mc->desc = "e200 instruction harness (not an MCU)";
+    mc->init = e200_cpu_machine_init;
+    mc->default_cpu_type = POWERPC_CPU_TYPE_NAME("e200z0");
+    mc->valid_cpu_types = valid_cpu_types;
+    mc->default_ram_id = "ram";
+    mc->default_ram_size = 64 * KiB;
+}
+
+static const TypeInfo e200_cpu_machine_info = {
+    .name = "e200-cpu-machine",
+    .parent = TYPE_MACHINE,
+    .instance_size = sizeof(E200CpuMachineState),
+    .class_init = e200_cpu_machine_class_init,
+};
+
 static void e200_fixture_register(void)
 {
     type_register_static(&fixture_net_info);
     type_register_static(&fixture_machine_info);
+    type_register_static(&e200_cpu_exit_info);
+    type_register_static(&e200_cpu_machine_info);
 }
 
 type_init(e200_fixture_register);
