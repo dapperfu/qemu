@@ -7,8 +7,8 @@ The controlling scope stays [plans/qemu-e200-embedded-io-sil-proposal-v3.md](qem
 - [x] Rename `e200-vle-mpc5744p-v3` to `e200-vle-v3` without resetting history
 - [ ] Pin LLVM SHA vs `e200_references` gitlink and write the revision manifest
 - [x] Index manuals, LLVM target diff, discrepancies, and SRS/RTM with all inherited IDs at Not started
-- [ ] Build baseline ppc system emulator and record pre-existing test results
-- [ ] After G0: synthetic machine, socket protocol, and Python harness
+- [x] Build baseline ppc system emulator and record pre-existing test results
+- [x] After G0: synthetic machine, socket protocol, and Python harness
 
 ## Baseline already identified
 
