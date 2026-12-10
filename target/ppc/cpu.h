@@ -851,6 +851,8 @@ enum {
      * for the VLE encoding. [Req: QEMU-SRS-CPU-005]
      */
     POWERPC_FLAG_VLE_ONLY  = 0x04000000,
+    /* Classic instruction set plus MAS2[VLE] page selection. */
+    POWERPC_FLAG_VLE       = 0x10000000,
 };
 
 /*

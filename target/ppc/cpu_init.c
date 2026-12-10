@@ -3270,6 +3270,8 @@ POWERPC_FAMILY(e6500)(ObjectClass *oc, const void *data)
  */
 static void init_proc_e200(CPUPPCState *env)
 {
+    register_BookE_sprs(env, 0x000000000000FFFFULL);
+    init_tlbs_emb(env);
     init_excp_BookE(env);
     env->dcache_line_size = 32;
     env->icache_line_size = 32;
@@ -3304,10 +3306,10 @@ static void init_proc_e200(CPUPPCState *env)
 E200_FAMILY(e200_vle_int, "e200 VLE integer core",
             E200_BASE_INSN, E200_BOOK_FLAGS | POWERPC_FLAG_VLE_ONLY)
 E200_FAMILY(e200_classic, "e200 classic Book E core",
-            E200_BASE_INSN, E200_BOOK_FLAGS)
+            E200_BASE_INSN, E200_BOOK_FLAGS | POWERPC_FLAG_VLE)
 E200_FAMILY(e200_spe, "e200 SPE core",
             E200_BASE_INSN | PPC_SPE | PPC_SPE_SINGLE,
-            E200_BOOK_FLAGS | POWERPC_FLAG_SPE)
+            E200_BOOK_FLAGS | POWERPC_FLAG_SPE | POWERPC_FLAG_VLE)
 E200_FAMILY(e200_vle_spe, "e200 VLE SPE core",
             E200_BASE_INSN | PPC_SPE | PPC_SPE_SINGLE,
             E200_BOOK_FLAGS | POWERPC_FLAG_SPE | POWERPC_FLAG_VLE_ONLY)
