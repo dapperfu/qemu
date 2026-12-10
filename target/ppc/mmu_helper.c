@@ -875,8 +875,9 @@ void HELPER(440_tlbwe)(CPUPPCState *env, uint32_t word, target_ulong entry,
     case 0:
         tlb->EPN = value & 0xFFFFFC00;
         tlb->size = booke_tlb_to_page_size((value >> 4) & 0xF);
-        tlb->attr &= ~0x1;
+        tlb->attr &= ~(0x1 | MAS2_VLE);
         tlb->attr |= (value >> 8) & 1;
+        tlb->attr |= env->spr[SPR_BOOKE_MAS2] & MAS2_VLE;
         if (value & 0x200) {
             tlb->prot |= PAGE_VALID;
         } else {
@@ -888,7 +889,7 @@ void HELPER(440_tlbwe)(CPUPPCState *env, uint32_t word, target_ulong entry,
         tlb->RPN = value & 0xFFFFFC0F;
         break;
     case 2:
-        tlb->attr = (tlb->attr & 0x1) | (value & 0x0000FF00);
+        tlb->attr = (tlb->attr & (0x1 | MAS2_VLE)) | (value & 0x0000FF00);
         tlb->prot = tlb->prot & PAGE_VALID;
         if (value & 0x1) {
             tlb->prot |= PAGE_READ << 4;
